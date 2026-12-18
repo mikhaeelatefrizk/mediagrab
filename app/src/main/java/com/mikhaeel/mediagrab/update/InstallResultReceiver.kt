@@ -38,7 +38,7 @@ class InstallResultReceiver : BroadcastReceiver() {
 
             PackageInstaller.STATUS_SUCCESS -> {
                 Notifications.cancel(context, Notifications.UPDATE_ID)
-                AppUpdater.clearPending(context)
+                AppUpdater.onInstalled(context)
             }
 
             PackageInstaller.STATUS_FAILURE_ABORTED ->

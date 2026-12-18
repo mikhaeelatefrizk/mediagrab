@@ -33,6 +33,7 @@ class UpdateInstallActivity : ComponentActivity() {
         // Start on the next loop turn: the transparent activity must be attached and resumed
         // before it hands off to the system installer.
         window.decorView.post {
+            if (closed || isFinishing) return@post
             lifecycleScope.launch {
                 AppUpdater.installPending(this@UpdateInstallActivity).onFailure { error ->
                     fail(error.message ?: "Could not start the update")

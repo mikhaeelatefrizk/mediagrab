@@ -721,7 +721,11 @@ private fun AppUpdatesSection() {
             }
             Text(if (working) "Checking..." else "Check for updates now")
         }
-        if (updateState is UpdateState.ReadyToInstall) {
+        // Keep the install button after a cancelled/failed attempt while the verified APK
+        // is still on disk, so the user can retry without waiting for the next check.
+        if (updateState is UpdateState.ReadyToInstall ||
+            (updateState is UpdateState.Failed && AppUpdater.hasPendingApk())
+        ) {
             OutlinedButton(
                 onClick = {
                     runCatching {

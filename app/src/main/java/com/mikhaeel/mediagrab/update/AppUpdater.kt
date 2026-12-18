@@ -318,6 +318,20 @@ object AppUpdater {
         _state.value = UpdateState.Failed(message ?: "The system installer rejected the update")
     }
 
+    /** Called by [InstallResultReceiver] after the system installer reports success. */
+    fun onInstalled(context: Context) {
+        clearPending(context)
+        _state.value = UpdateState.Idle
+    }
+
+    /** True when a verified, downloaded update APK is still waiting on disk. */
+    fun hasPendingApk(): Boolean {
+        val code = Settings.pendingUpdateCode
+        val path = Settings.pendingUpdatePath
+        return code > BuildConfig.VERSION_CODE && path != null &&
+            File(path).let { it.isFile && it.length() > 0 }
+    }
+
     /** Removes the downloaded APK and forgets the pending update. */
     fun clearPending(context: Context) {
         Settings.clearPendingUpdate()
@@ -338,13 +352,9 @@ object AppUpdater {
      */
     private fun bestKnownState(previous: UpdateState, error: Exception): UpdateState {
         if (previous is UpdateState.ReadyToInstall) return previous
-        val code = Settings.pendingUpdateCode
-        val path = Settings.pendingUpdatePath
         val name = Settings.pendingUpdateName
-        if (code > BuildConfig.VERSION_CODE && path != null && name != null &&
-            File(path).let { it.isFile && it.length() > 0 }
-        ) {
-            return UpdateState.ReadyToInstall(name, code)
+        if (name != null && hasPendingApk()) {
+            return UpdateState.ReadyToInstall(name, Settings.pendingUpdateCode)
         }
         return UpdateState.Failed(friendlyError(error))
     }
