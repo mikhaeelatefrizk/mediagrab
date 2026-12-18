@@ -90,6 +90,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import coil.compose.AsyncImage
 import com.mikhaeel.mediagrab.BuildConfig
 import com.mikhaeel.mediagrab.core.EngineChannel
@@ -124,6 +127,15 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent { MediaGrabTheme { HomeScreen() } }
+        // Auto-prompt only while this activity is actually in the foreground: a download that
+        // finishes in the background is picked up by onResume / the next RESUMED replay.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                AppUpdater.state.collect { state ->
+                    if (state is UpdateState.ReadyToInstall) maybePromptPendingInstall(this@MainActivity)
+                }
+            }
+        }
     }
 
     override fun onResume() {
@@ -224,11 +236,6 @@ private fun HomeScreen() {
     var url by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
-    val updateState by AppUpdater.state.collectAsState()
-
-    // If the background worker finishes downloading an update while the app is already in
-    // the foreground, pop the installer right away instead of waiting for the next launch.
-    LaunchedEffect(updateState) { maybePromptPendingInstall(context) }
 
     // Downloads run in a foreground service; without this permission on Android 13+ the
     // progress notification is silently suppressed. Asked once, ever; the battery prompt is

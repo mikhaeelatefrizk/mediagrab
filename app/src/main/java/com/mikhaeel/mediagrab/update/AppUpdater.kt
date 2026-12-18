@@ -34,6 +34,8 @@ sealed interface UpdateState {
     data class UpToDate(val versionName: String) : UpdateState
     data class Downloading(val versionName: String, val percent: Int) : UpdateState
     data class ReadyToInstall(val versionName: String, val versionCode: Long) : UpdateState
+    /** A PackageInstaller session is being prepared/handed to the system installer. */
+    data object Installing : UpdateState
     data class Failed(val message: String) : UpdateState
     /** This build has no GitHub token baked in, so the private release feed cannot be read. */
     data class Unavailable(val message: String) : UpdateState
@@ -217,6 +219,15 @@ object AppUpdater {
                 Log.i(TAG, "update $versionName ($versionCode) downloaded and verified")
                 Result.success(_state.value)
             } catch (e: CancellationException) {
+                // WorkManager stopped us (e.g. network lost). Do not leave "Downloading..."
+                // on screen; fall back to the last usable state.
+                val pendingName = Settings.pendingUpdateName
+                _state.value = when {
+                    previous is UpdateState.ReadyToInstall -> previous
+                    pendingName != null && hasPendingApk() ->
+                        UpdateState.ReadyToInstall(pendingName, Settings.pendingUpdateCode)
+                    else -> UpdateState.Idle
+                }
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "update check failed: ${e.message}")
@@ -240,6 +251,7 @@ object AppUpdater {
             if (state.percent >= 0) "Downloading v${state.versionName}... ${state.percent}%"
             else "Downloading v${state.versionName}..."
         is UpdateState.ReadyToInstall -> "Update v${state.versionName} downloaded and verified."
+        UpdateState.Installing -> "Opening the system installer..."
         is UpdateState.Failed -> "Update failed: ${state.message}"
         is UpdateState.Unavailable -> state.message
     }
@@ -260,12 +272,6 @@ object AppUpdater {
             _state.value = UpdateState.Failed(message)
             return@withContext Result.failure(IllegalStateException(message))
         }
-        // Clear a stale Failed from an earlier attempt so a fresh failure with the same text
-        // still reaches observers (StateFlow suppresses equal consecutive values).
-        if (_state.value is UpdateState.Failed) {
-            _state.value = UpdateState.ReadyToInstall(name ?: "", code)
-        }
-
         val pm = context.packageManager
         if (!pm.canRequestPackageInstalls()) {
             // One-time Android permission: send the user to the system toggle. The pending
@@ -285,15 +291,27 @@ object AppUpdater {
             return@withContext Result.failure(IllegalStateException(message))
         }
 
+        // A distinct state from ReadyToInstall so the UI's auto-prompt does not react to a
+        // retry, and so a failure after Installing always emits (StateFlow drops equal values).
+        _state.value = UpdateState.Installing
         var sessionId = -1
-        runCatching {
+        try {
             val installer = pm.packageInstaller
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
             params.setSize(file.length())
             sessionId = installer.createSession(params)
             installer.openSession(sessionId).use { session ->
                 session.openWrite("base.apk", 0, file.length()).use { out ->
-                    file.inputStream().use { input -> input.copyTo(out, BUFFER_SIZE) }
+                    file.inputStream().use { input ->
+                        val buffer = ByteArray(BUFFER_SIZE)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            out.write(buffer, 0, read)
+                        }
+                    }
+                    currentCoroutineContext().ensureActive()
                     session.fsync(out)
                 }
                 val callback = android.app.PendingIntent.getBroadcast(
@@ -304,12 +322,22 @@ object AppUpdater {
                         .setPackage(context.packageName),
                     android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE,
                 )
+                currentCoroutineContext().ensureActive()
                 session.commit(callback.intentSender)
             }
-        }.onFailure { e ->
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            // Activity went away mid-copy: drop the half-written session, keep the APK.
+            if (sessionId >= 0) runCatching { pm.packageInstaller.abandonSession(sessionId) }
+            if (_state.value is UpdateState.Installing) {
+                _state.value = UpdateState.ReadyToInstall(name ?: "", code)
+            }
+            throw e
+        } catch (e: Exception) {
             if (sessionId >= 0) runCatching { pm.packageInstaller.abandonSession(sessionId) }
             Log.w(TAG, "could not start install session: ${e.message}")
             _state.value = UpdateState.Failed(e.message ?: "Could not start the installer")
+            Result.failure(e)
         }
     }
 
@@ -336,7 +364,13 @@ object AppUpdater {
     fun clearPending(context: Context) {
         Settings.clearPendingUpdate()
         // Never delete files under a check that is currently downloading into that directory.
-        if (!checkMutex.isLocked) clearStaleDownloads(context, keepCode = 0)
+        if (checkMutex.tryLock()) {
+            try {
+                clearStaleDownloads(context, keepCode = 0)
+            } finally {
+                checkMutex.unlock()
+            }
+        }
     }
 
     // ---------------------------------------------------------------- internals

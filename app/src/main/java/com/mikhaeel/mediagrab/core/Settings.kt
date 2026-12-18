@@ -42,6 +42,7 @@ object Settings {
     private const val KEY_PENDING_UPDATE_PATH = "pending_update_path"
     private const val KEY_PROMPTED_UPDATE_CODE = "prompted_update_code"
     private const val KEY_PERMISSION_PROMPTED_CODE = "permission_prompted_code"
+    private const val KEY_NOTIFIED_UPDATE_CODE = "notified_update_code"
 
     private lateinit var prefs: SharedPreferences
 
@@ -71,7 +72,10 @@ object Settings {
     /** True once [init] has run; WorkManager workers can outlive the Application startup order. */
     fun isInitialized(): Boolean = ::prefs.isInitialized
 
+    @Synchronized
     fun init(context: Context) {
+        // WorkManager's startup initializer can initialize us before Application.onCreate.
+        if (::prefs.isInitialized) return
         prefs = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
         _audioFormat.value = runCatching {
             AudioFormat.valueOf(prefs.getString(KEY_AUDIO_FORMAT, null) ?: AudioFormat.M4A_BEST.name)
@@ -170,11 +174,18 @@ object Settings {
         get() = prefs.getLong(KEY_PERMISSION_PROMPTED_CODE, 0L)
         set(value) = prefs.edit { putLong(KEY_PERMISSION_PROMPTED_CODE, value) }
 
+    /** Highest versionCode the "update ready" notification was already posted for. */
+    var notifiedUpdateCode: Long
+        get() = prefs.getLong(KEY_NOTIFIED_UPDATE_CODE, 0L)
+        set(value) = prefs.edit { putLong(KEY_NOTIFIED_UPDATE_CODE, value) }
+
     fun setPendingUpdate(code: Long, name: String, path: String) {
+        val alreadyNotified = notifiedUpdateCode
         prefs.edit {
             putLong(KEY_PENDING_UPDATE_CODE, code)
             putString(KEY_PENDING_UPDATE_NAME, name)
             putString(KEY_PENDING_UPDATE_PATH, path)
+            if (alreadyNotified != code) putLong(KEY_NOTIFIED_UPDATE_CODE, 0L)
         }
     }
 
@@ -185,6 +196,7 @@ object Settings {
             remove(KEY_PENDING_UPDATE_PATH)
             remove(KEY_PROMPTED_UPDATE_CODE)
             remove(KEY_PERMISSION_PROMPTED_CODE)
+            remove(KEY_NOTIFIED_UPDATE_CODE)
         }
     }
 

@@ -28,8 +28,8 @@ class UpdateWorker(
 
     override suspend fun doWork(): Result {
         // WorkManager's startup initializer can run a worker before Application.onCreate,
-        // which is where Settings is normally initialized.
-        if (!Settings.isInitialized()) Settings.init(applicationContext)
+        // which is where Settings is normally initialized. init() is idempotent.
+        Settings.init(applicationContext)
         if (!Settings.autoUpdateApp.value || !AppUpdater.isConfigured) return Result.success()
 
         if (Downloads.jobs.value.any { it.isActive }) {
@@ -38,7 +38,9 @@ class UpdateWorker(
         }
 
         val state = AppUpdater.checkAndDownload(applicationContext).getOrNull()
-        if (state is UpdateState.ReadyToInstall) {
+        if (state is UpdateState.ReadyToInstall && Settings.notifiedUpdateCode != state.versionCode) {
+            // Post once per version so a dismissed notification is not re-posted every period.
+            Settings.notifiedUpdateCode = state.versionCode
             Notifications.notifyUpdateReady(applicationContext, state.versionName)
         }
         // Transient failures (offline, GitHub hiccup) are not retried aggressively: the next

@@ -50,7 +50,9 @@ Repository secrets used by the workflow:
 | `UPDATE_TOKEN` | fine-grained PAT, `Contents: Read` on this repo only |
 
 Without `KEYSTORE_BASE64` the workflow refuses to publish (it will not silently ship a
-debug-signed APK that cannot upgrade the installed app).
+debug-signed APK that cannot upgrade the installed app). If `UPDATE_TOKEN` is not set yet, the
+release is still published, but its in-app updater reports "not configured" until a release is
+built with the secret in place.
 
 ---
 

@@ -77,10 +77,8 @@ jobs:
           UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "${UPDATE_TOKEN:-}" ]; then
-            echo "::error::UPDATE_TOKEN secret is missing; refusing to publish an APK that cannot self-update."
-            exit 1
-          fi
+          # Without the UPDATE_TOKEN secret the build still succeeds, but its in-app updater
+          # reports "not configured" until a later release is built with the secret set.
           chmod +x gradlew
           ./gradlew --no-daemon --no-build-cache assembleRelease lintRelease \
             -PappVersionCode=${{ steps.version.outputs.code }} \
