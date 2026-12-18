@@ -73,8 +73,8 @@ pairing code*):
 C:\Android\Sdk\platform-tools\adb.exe pair 192.168.1.x:PORT
 ```
 
-Local builds carry no `UPDATE_TOKEN` unless you pass `-PupdateToken=...` or set the
-`UPDATE_TOKEN` environment variable, so the in-app updater reports "not configured" for them.
+Local builds carry no `UPDATE_TOKEN` unless you set the `UPDATE_TOKEN` environment variable
+for the build, so the in-app updater reports "not configured" for them.
 `MediaGrab.apk` in the project root is the last hand-built signed release (v1.0); the real
 feed is GitHub Releases.
 
@@ -214,7 +214,8 @@ unrecoverable, and the message says which: private, deleted, age-restricted, or 
 - **App updates need one tap.** Android does not let a sideloaded app silently replace
   itself. MediaGrab downloads and verifies the new version by itself and then shows the
   system install confirmation; a single tap on **Install** finishes the update. The check runs
-  every 15 minutes while the phone is online and immediately when the app is opened.
+  every 15 minutes while the phone is online and at app open (throttled to once every 5
+  minutes).
 - **Prebuilt APK install only.** The updater is not part of the hand-built v1.0 APK; it
   arrives with the first release published by GitHub Actions.
 

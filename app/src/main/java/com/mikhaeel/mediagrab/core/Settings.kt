@@ -41,6 +41,7 @@ object Settings {
     private const val KEY_PENDING_UPDATE_NAME = "pending_update_name"
     private const val KEY_PENDING_UPDATE_PATH = "pending_update_path"
     private const val KEY_PROMPTED_UPDATE_CODE = "prompted_update_code"
+    private const val KEY_PERMISSION_PROMPTED_CODE = "permission_prompted_code"
 
     private lateinit var prefs: SharedPreferences
 
@@ -66,6 +67,9 @@ object Settings {
     private val _autoUpdateApp = MutableStateFlow(true)
     val autoUpdateApp: StateFlow<Boolean> = _autoUpdateApp.asStateFlow()
 
+
+    /** True once [init] has run; WorkManager workers can outlive the Application startup order. */
+    fun isInitialized(): Boolean = ::prefs.isInitialized
 
     fun init(context: Context) {
         prefs = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -161,6 +165,11 @@ object Settings {
         get() = prefs.getLong(KEY_PROMPTED_UPDATE_CODE, 0L)
         set(value) = prefs.edit { putLong(KEY_PROMPTED_UPDATE_CODE, value) }
 
+    /** Version for which the one-time "Install unknown apps" settings page was opened. */
+    var permissionPromptedCode: Long
+        get() = prefs.getLong(KEY_PERMISSION_PROMPTED_CODE, 0L)
+        set(value) = prefs.edit { putLong(KEY_PERMISSION_PROMPTED_CODE, value) }
+
     fun setPendingUpdate(code: Long, name: String, path: String) {
         prefs.edit {
             putLong(KEY_PENDING_UPDATE_CODE, code)
@@ -175,6 +184,7 @@ object Settings {
             remove(KEY_PENDING_UPDATE_NAME)
             remove(KEY_PENDING_UPDATE_PATH)
             remove(KEY_PROMPTED_UPDATE_CODE)
+            remove(KEY_PERMISSION_PROMPTED_CODE)
         }
     }
 

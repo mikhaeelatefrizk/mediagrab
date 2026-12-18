@@ -9,15 +9,21 @@ import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.net.toUri
 import com.mikhaeel.mediagrab.BuildConfig
 import com.mikhaeel.mediagrab.core.Settings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -66,6 +72,9 @@ object AppUpdater {
             .build()
     }
 
+    /** Serializes checks so the periodic worker, launch check and manual tap never overlap. */
+    private val checkMutex = Mutex()
+
     private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val state: StateFlow<UpdateState> = _state.asStateFlow()
 
@@ -97,6 +106,7 @@ object AppUpdater {
     /**
      * Checks the latest release and, when it is newer than the running app, downloads and
      * verifies it. Safe to call from any dispatcher; all I/O happens on [Dispatchers.IO].
+     * If another check is already running, returns immediately with the current state.
      */
     suspend fun checkAndDownload(context: Context): Result<UpdateState> = withContext(Dispatchers.IO) {
         val app = context.applicationContext
@@ -106,98 +116,116 @@ object AppUpdater {
             return@withContext Result.failure(IllegalStateException(message))
         }
 
-        _state.value = UpdateState.Checking
+        if (!checkMutex.tryLock()) {
+            // The worker or a manual tap is already checking/downloading; just report along.
+            return@withContext Result.success(_state.value)
+        }
+
+        var partToClean: File? = null
         try {
-            val release = apiGetJson("$API/repos/${BuildConfig.UPDATE_OWNER}/${BuildConfig.UPDATE_REPO}/releases/latest")
-            val assets = release.optJSONArray("assets") ?: error("Release has no assets")
-            val manifestAsset = findAsset(assets, MANIFEST_ASSET)
-                ?: error("Release is missing $MANIFEST_ASSET")
-            val manifest = JSONObject(downloadText(manifestAsset))
+            val previous = _state.value
+            _state.value = UpdateState.Checking
+            try {
+                val release = apiGetJson(
+                    "$API/repos/${BuildConfig.UPDATE_OWNER}/${BuildConfig.UPDATE_REPO}/releases/latest"
+                )
+                val assets = release.optJSONArray("assets") ?: error("Release has no assets")
+                val manifestAsset = findAsset(assets, MANIFEST_ASSET)
+                    ?: error("Release is missing $MANIFEST_ASSET")
+                val manifest = JSONObject(downloadText(manifestAsset))
 
-            val versionCode = manifest.getLong("versionCode")
-            val versionName = manifest.getString("versionName")
-            Settings.lastAppUpdateCheck = System.currentTimeMillis()
+                val versionCode = manifest.getLong("versionCode")
+                val versionName = manifest.getString("versionName")
+                Settings.lastAppUpdateCheck = System.currentTimeMillis()
 
-            if (versionCode <= BuildConfig.VERSION_CODE) {
-                clearPending(app)
-                _state.value = UpdateState.UpToDate(BuildConfig.VERSION_NAME)
-                return@withContext Result.success(_state.value)
-            }
+                if (versionCode <= BuildConfig.VERSION_CODE) {
+                    clearPendingLocked(app)
+                    _state.value = UpdateState.UpToDate(BuildConfig.VERSION_NAME)
+                    return@withContext Result.success(_state.value)
+                }
 
-            val expectedSha = manifest.getString("sha256").lowercase()
-            val existing = File(app.filesDir, "$UPDATES_DIR/update-$versionCode.apk")
-            if (existing.isFile && fileSha256(existing) == expectedSha) {
-                // Already downloaded and intact: just re-announce it.
-                Settings.setPendingUpdate(versionCode, versionName, existing.absolutePath)
-                _state.value = UpdateState.ReadyToInstall(versionName, versionCode)
-                return@withContext Result.success(_state.value)
-            }
+                val expectedSha = manifest.getString("sha256").lowercase()
+                val existing = File(app.filesDir, "$UPDATES_DIR/update-$versionCode.apk")
+                if (existing.isFile && fileSha256(existing) == expectedSha) {
+                    // Already downloaded and intact: just re-announce it.
+                    Settings.setPendingUpdate(versionCode, versionName, existing.absolutePath)
+                    _state.value = UpdateState.ReadyToInstall(versionName, versionCode)
+                    return@withContext Result.success(_state.value)
+                }
 
-            val apkAsset = findAsset(assets, manifest.getString("apk"))
-                ?: error("Release is missing the APK asset")
-            val dir = File(app.filesDir, UPDATES_DIR).apply { mkdirs() }
-            clearStaleDownloads(app, keepCode = versionCode)
-            val part = File(dir, "update-$versionCode.apk.part")
-            part.delete()
-            val expectedSize = manifest.optLong("size", -1L)
+                val apkAsset = findAsset(assets, manifest.getString("apk"))
+                    ?: error("Release is missing the APK asset")
+                val dir = File(app.filesDir, UPDATES_DIR).apply { mkdirs() }
+                clearStaleDownloads(app, keepCode = versionCode)
+                val part = File(dir, "update-$versionCode.apk.part")
+                partToClean = part
+                part.delete()
+                val expectedSize = manifest.optLong("size", -1L)
 
-            val request = Request.Builder()
-                .url(apkAsset.getString("url"))
-                .header("Authorization", "Bearer ${BuildConfig.UPDATE_TOKEN}")
-                .header("Accept", "application/octet-stream")
-                .header("User-Agent", USER_AGENT)
-                .build()
-            val digest = MessageDigest.getInstance("SHA-256")
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) error("Download failed (HTTP ${response.code})")
-                val body = response.body
-                val total = body.contentLength().takeIf { it > 0 } ?: expectedSize
-                var downloaded = 0L
-                var lastPercent = Int.MIN_VALUE
-                part.outputStream().use { out ->
-                    body.byteStream().use { input ->
-                        val buffer = ByteArray(BUFFER_SIZE)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            out.write(buffer, 0, read)
-                            digest.update(buffer, 0, read)
-                            downloaded += read
-                            val percent = if (total > 0) ((downloaded * 100) / total).toInt() else -1
-                            if (percent != lastPercent) {
-                                lastPercent = percent
-                                _state.value = UpdateState.Downloading(versionName, percent)
+                val request = Request.Builder()
+                    .url(apkAsset.getString("url"))
+                    .header("Authorization", "Bearer ${BuildConfig.UPDATE_TOKEN}")
+                    .header("Accept", "application/octet-stream")
+                    .header("User-Agent", USER_AGENT)
+                    .build()
+                val digest = MessageDigest.getInstance("SHA-256")
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) error("Download failed (HTTP ${response.code})")
+                    val body = response.body
+                    val total = body.contentLength().takeIf { it > 0 } ?: expectedSize
+                    var downloaded = 0L
+                    var lastPercent = Int.MIN_VALUE
+                    part.outputStream().use { out ->
+                        body.byteStream().use { input ->
+                            val buffer = ByteArray(BUFFER_SIZE)
+                            while (true) {
+                                // Stop promptly if WorkManager cancels this worker.
+                                currentCoroutineContext().ensureActive()
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                out.write(buffer, 0, read)
+                                digest.update(buffer, 0, read)
+                                downloaded += read
+                                val percent = if (total > 0) ((downloaded * 100) / total).toInt() else -1
+                                if (percent != lastPercent) {
+                                    lastPercent = percent
+                                    _state.value = UpdateState.Downloading(versionName, percent)
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-            if (actualSha != expectedSha) {
-                part.delete()
-                error("Downloaded update failed its integrity check")
-            }
-            if (expectedSize > 0 && part.length() != expectedSize) {
-                part.delete()
-                error("Downloaded update has the wrong size")
-            }
+                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                if (actualSha != expectedSha) {
+                    error("Downloaded update failed its integrity check")
+                }
+                if (expectedSize > 0 && part.length() != expectedSize) {
+                    error("Downloaded update has the wrong size")
+                }
 
-            verifyApk(app, part, versionCode)
-            if (!part.renameTo(existing)) {
-                part.delete()
-                error("Could not finalize the downloaded update")
-            }
+                verifyApk(app, part, versionCode)
+                if (!part.renameTo(existing)) {
+                    error("Could not finalize the downloaded update")
+                }
+                partToClean = null
 
-            Settings.setPendingUpdate(versionCode, versionName, existing.absolutePath)
-            Settings.promptedUpdateCode = 0L
-            _state.value = UpdateState.ReadyToInstall(versionName, versionCode)
-            Log.i(TAG, "update $versionName ($versionCode) downloaded and verified")
-            Result.success(_state.value)
-        } catch (e: Exception) {
-            Log.w(TAG, "update check failed: ${e.message}")
-            _state.value = UpdateState.Failed(friendlyError(e))
-            Result.failure(e)
+                Settings.setPendingUpdate(versionCode, versionName, existing.absolutePath)
+                Settings.promptedUpdateCode = 0L
+                Settings.permissionPromptedCode = 0L
+                _state.value = UpdateState.ReadyToInstall(versionName, versionCode)
+                Log.i(TAG, "update $versionName ($versionCode) downloaded and verified")
+                Result.success(_state.value)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "update check failed: ${e.message}")
+                _state.value = bestKnownState(previous, e)
+                Result.failure(e)
+            }
+        } finally {
+            partToClean?.delete()
+            checkMutex.unlock()
         }
     }
 
@@ -219,39 +247,50 @@ object AppUpdater {
     /**
      * Starts a PackageInstaller session for the verified, pending APK. Must be called from a
      * foreground activity ([UpdateInstallActivity]): the result arrives on [InstallResultReceiver].
+     * Copies the APK on [Dispatchers.IO]; the one activity launch is posted to the main thread.
      */
-    fun installPending(context: Context): Result<Unit> {
+    suspend fun installPending(context: Context): Result<Unit> = withContext(Dispatchers.IO) {
         val path = Settings.pendingUpdatePath
         val code = Settings.pendingUpdateCode
+        val name = Settings.pendingUpdateName
         val file = if (path != null) File(path) else null
         if (file == null || !file.isFile || code <= 0) {
             clearPending(context)
             val message = "No downloaded update is pending"
             _state.value = UpdateState.Failed(message)
-            return Result.failure(IllegalStateException(message))
+            return@withContext Result.failure(IllegalStateException(message))
+        }
+        // Clear a stale Failed from an earlier attempt so a fresh failure with the same text
+        // still reaches observers (StateFlow suppresses equal consecutive values).
+        if (_state.value is UpdateState.Failed) {
+            _state.value = UpdateState.ReadyToInstall(name ?: "", code)
         }
 
         val pm = context.packageManager
         if (!pm.canRequestPackageInstalls()) {
-            // One-time Android permission: let MediaGrab hand installs to the system installer.
-            runCatching {
-                context.startActivity(
-                    Intent(
-                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        "package:${context.packageName}".toUri(),
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
+            // One-time Android permission: send the user to the system toggle. The pending
+            // update stays ReadyToInstall so the install button does not disappear; once the
+            // toggle is on, returning to the app retries automatically.
+            withContext(Dispatchers.Main) {
+                runCatching {
+                    context.startActivity(
+                        Intent(
+                            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            "package:${context.packageName}".toUri(),
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
             }
             val message = "Allow \"Install unknown apps\" for MediaGrab, then tap Install again."
-            _state.value = UpdateState.Failed(message)
-            return Result.failure(IllegalStateException(message))
+            return@withContext Result.failure(IllegalStateException(message))
         }
 
-        return runCatching {
+        var sessionId = -1
+        runCatching {
             val installer = pm.packageInstaller
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
             params.setSize(file.length())
-            val sessionId = installer.createSession(params)
+            sessionId = installer.createSession(params)
             installer.openSession(sessionId).use { session ->
                 session.openWrite("base.apk", 0, file.length()).use { out ->
                     file.inputStream().use { input -> input.copyTo(out, BUFFER_SIZE) }
@@ -268,6 +307,7 @@ object AppUpdater {
                 session.commit(callback.intentSender)
             }
         }.onFailure { e ->
+            if (sessionId >= 0) runCatching { pm.packageInstaller.abandonSession(sessionId) }
             Log.w(TAG, "could not start install session: ${e.message}")
             _state.value = UpdateState.Failed(e.message ?: "Could not start the installer")
         }
@@ -281,10 +321,33 @@ object AppUpdater {
     /** Removes the downloaded APK and forgets the pending update. */
     fun clearPending(context: Context) {
         Settings.clearPendingUpdate()
-        clearStaleDownloads(context, keepCode = 0)
+        // Never delete files under a check that is currently downloading into that directory.
+        if (!checkMutex.isLocked) clearStaleDownloads(context, keepCode = 0)
     }
 
     // ---------------------------------------------------------------- internals
+
+    private fun clearPendingLocked(context: Context) {
+        Settings.clearPendingUpdate()
+        clearStaleDownloads(context, keepCode = 0)
+    }
+
+    /**
+     * After a failed check, keep a verified update that is already on disk installable instead
+     * of replacing it with a transient network error.
+     */
+    private fun bestKnownState(previous: UpdateState, error: Exception): UpdateState {
+        if (previous is UpdateState.ReadyToInstall) return previous
+        val code = Settings.pendingUpdateCode
+        val path = Settings.pendingUpdatePath
+        val name = Settings.pendingUpdateName
+        if (code > BuildConfig.VERSION_CODE && path != null && name != null &&
+            File(path).let { it.isFile && it.length() > 0 }
+        ) {
+            return UpdateState.ReadyToInstall(name, code)
+        }
+        return UpdateState.Failed(friendlyError(error))
+    }
 
     private fun apiGetJson(url: String): JSONObject {
         val request = Request.Builder()
@@ -295,8 +358,16 @@ object AppUpdater {
             .header("User-Agent", USER_AGENT)
             .build()
         client.newCall(request).execute().use { response ->
-            if (response.code == 401 || response.code == 403) error("GitHub rejected the update token")
-            if (response.code == 404) error("No GitHub release has been published yet")
+            if (response.code == 401) error("GitHub rejected the update token")
+            if (response.code == 403) {
+                if (response.header("X-RateLimit-Remaining") == "0") {
+                    error("GitHub rate limit reached; will retry on the next check")
+                }
+                error("GitHub refused access to the release feed")
+            }
+            if (response.code == 404) {
+                error("No release found (or the update token lacks access to the repo)")
+            }
             if (!response.isSuccessful) error("GitHub returned HTTP ${response.code}")
             return JSONObject(response.body.string())
         }
@@ -368,9 +439,9 @@ object AppUpdater {
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
-    private fun friendlyError(e: Exception): String = when {
-        e.message?.contains("token", ignoreCase = true) == true -> "GitHub rejected the update token"
-        e.message?.contains("release", ignoreCase = true) == true -> e.message ?: "No release found"
+    private fun friendlyError(e: Exception): String = when (e) {
+        is UnknownHostException -> "No internet connection to GitHub"
+        is SocketTimeoutException -> "GitHub timed out; will retry"
         else -> e.message ?: "Unknown error"
     }
 }

@@ -159,12 +159,27 @@ private object UpdateChecker {
 
 /**
  * Pops Android's install confirmation for a verified update that is waiting on disk. Runs at
- * most once per version, and never on top of an active media download.
+ * most once per version, and never on top of an active media download. If the one-time
+ * "Install unknown apps" grant is still missing, opens that system page once instead; coming
+ * back from it re-enters this function through onResume and starts the installer.
  */
 private fun maybePromptPendingInstall(context: Context) {
     val ready = AppUpdater.state.value as? UpdateState.ReadyToInstall ?: return
     if (Settings.promptedUpdateCode == ready.versionCode) return
     if (Downloads.jobs.value.any { it.isActive }) return
+    if (!context.packageManager.canRequestPackageInstalls()) {
+        if (Settings.permissionPromptedCode == ready.versionCode) return
+        Settings.permissionPromptedCode = ready.versionCode
+        runCatching {
+            context.startActivity(
+                Intent(
+                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    "package:${context.packageName}".toUri(),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+        return
+    }
     Settings.promptedUpdateCode = ready.versionCode
     runCatching {
         context.startActivity(
@@ -694,16 +709,17 @@ private fun AppUpdatesSection() {
         else MaterialTheme.colorScheme.onSurfaceVariant,
     )
     Spacer(Modifier.height(6.dp))
+    val working = checking || updateState is UpdateState.Checking || updateState is UpdateState.Downloading
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(
             onClick = { UpdateChecker.start(context) },
-            enabled = !checking && AppUpdater.isConfigured,
+            enabled = !working && AppUpdater.isConfigured,
         ) {
-            if (checking) {
+            if (working) {
                 CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                 Spacer(Modifier.width(8.dp))
             }
-            Text(if (checking) "Checking..." else "Check for updates now")
+            Text(if (working) "Checking..." else "Check for updates now")
         }
         if (updateState is UpdateState.ReadyToInstall) {
             OutlinedButton(

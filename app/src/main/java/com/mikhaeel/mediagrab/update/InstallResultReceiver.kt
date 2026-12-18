@@ -26,10 +26,13 @@ class InstallResultReceiver : BroadcastReceiver() {
         when (status) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 val confirm = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
-                if (confirm != null) {
+                val launched = confirm != null && runCatching {
                     confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    runCatching { context.startActivity(confirm) }
-                        .onFailure { Log.w(TAG, "could not launch the installer UI: ${it.message}") }
+                    context.startActivity(confirm)
+                }.onFailure { Log.w(TAG, "could not launch the installer UI: ${it.message}") }.isSuccess
+                if (!launched) {
+                    abandon(context, intent)
+                    AppUpdater.installFailed(context, "Could not open the system installer")
                 }
             }
 
@@ -38,7 +41,17 @@ class InstallResultReceiver : BroadcastReceiver() {
                 AppUpdater.clearPending(context)
             }
 
+            PackageInstaller.STATUS_FAILURE_ABORTED ->
+                AppUpdater.installFailed(context, "Update install was cancelled")
+
             else -> AppUpdater.installFailed(context, message)
+        }
+    }
+
+    private fun abandon(context: Context, intent: Intent) {
+        val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+        if (sessionId >= 0) {
+            runCatching { context.packageManager.packageInstaller.abandonSession(sessionId) }
         }
     }
 

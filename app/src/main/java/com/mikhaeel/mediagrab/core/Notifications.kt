@@ -71,6 +71,8 @@ object Notifications {
             .setContentTitle("MediaGrab $versionName is ready")
             .setContentText("Tap to install the update.")
             .setAutoCancel(true)
+            // Re-posting the same ready notification every 15 minutes must not alert again.
+            .setOnlyAlertOnce(true)
             .setContentIntent(contentIntent)
             .build()
         post(context, UPDATE_ID, notification)

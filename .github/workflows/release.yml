@@ -23,10 +23,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -77,15 +77,20 @@ jobs:
           UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
         run: |
           set -euo pipefail
+          if [ -z "${UPDATE_TOKEN:-}" ]; then
+            echo "::error::UPDATE_TOKEN secret is missing; refusing to publish an APK that cannot self-update."
+            exit 1
+          fi
           chmod +x gradlew
-          ./gradlew --no-daemon assembleRelease lintRelease \
+          ./gradlew --no-daemon --no-build-cache assembleRelease lintRelease \
             -PappVersionCode=${{ steps.version.outputs.code }} \
             -PappVersionName=${{ steps.version.outputs.name }}
 
       - name: Verify APK signature
         run: |
           set -euo pipefail
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs \
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          "$SDK_ROOT/build-tools/36.0.0/apksigner" verify --print-certs \
             app/build/outputs/apk/release/app-release.apk
 
       - name: Build release assets
@@ -114,10 +119,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release create "${{ steps.assets.outputs.tag }}" \
-            "dist/${{ steps.assets.outputs.apk_name }}" \
-            "dist/update.json" \
-            --target "${{ github.sha }}" \
-            --title "MediaGrab ${{ steps.version.outputs.name }}" \
-            --notes "Automated release built from commit ${GITHUB_SHA} by GitHub Actions." \
-            --latest
+          TAG="${{ steps.assets.outputs.tag }}"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG already exists for this run number; nothing to publish."
+          else
+            gh release create "$TAG" \
+              "dist/${{ steps.assets.outputs.apk_name }}" \
+              "dist/update.json" \
+              --target "${{ github.sha }}" \
+              --title "MediaGrab ${{ steps.version.outputs.name }}" \
+              --notes "Automated release built from commit ${GITHUB_SHA} by GitHub Actions." \
+              --latest
+          fi
