@@ -19,6 +19,8 @@ concurrency:
 
 jobs:
   release:
+    # A docs-only commit can say [skip ci] in its message to avoid cutting a new release.
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip ci]')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
