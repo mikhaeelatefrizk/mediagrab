@@ -1,0 +1,27 @@
+# Gradle / build output
+.gradle/
+.kotlin/
+build/
+app/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Local machine configuration
+local.properties
+
+# Signing material - lives only on this PC and in GitHub Actions secrets
+keystore.properties
+*.jks
+*.keystore
+
+# IDE / OS noise
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+captures/
+.externalNativeBuild/
+.cxx/

@@ -1,0 +1,376 @@
+package com.mikhaeel.mediagrab.update
+
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
+import android.util.Log
+import androidx.core.content.pm.PackageInfoCompat
+import androidx.core.net.toUri
+import com.mikhaeel.mediagrab.BuildConfig
+import com.mikhaeel.mediagrab.core.Settings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+
+/** What the self-updater is doing right now. Surfaced in Settings and in the notification. */
+sealed interface UpdateState {
+    data object Idle : UpdateState
+    data object Checking : UpdateState
+    data class UpToDate(val versionName: String) : UpdateState
+    data class Downloading(val versionName: String, val percent: Int) : UpdateState
+    data class ReadyToInstall(val versionName: String, val versionCode: Long) : UpdateState
+    data class Failed(val message: String) : UpdateState
+    /** This build has no GitHub token baked in, so the private release feed cannot be read. */
+    data class Unavailable(val message: String) : UpdateState
+}
+
+/**
+ * In-app updater driven by GitHub Releases of the private repo.
+ *
+ * A push to `main` makes GitHub Actions build and sign a new APK, bump the versionCode, and
+ * attach `update.json` plus the APK to a release. This object polls `releases/latest`, compares
+ * versionCodes, downloads the APK and verifies it before it is ever offered to the installer:
+ *
+ *  - SHA-256 must match the digest published in `update.json`.
+ *  - package name and versionCode must match what the manifest promised.
+ *  - the APK's signing certificate must be identical to the certificate of the installed app,
+ *    so a tampered release asset can never be installed over MediaGrab.
+ *
+ * Installation itself goes through [UpdateInstallActivity] (PackageInstaller session): Android
+ * shows its standard confirmation sheet, so no root or device-owner privileges are involved.
+ */
+object AppUpdater {
+
+    private const val TAG = "AppUpdater"
+    private const val API = "https://api.github.com"
+    private const val USER_AGENT = "MediaGrab-Updater"
+    private const val MANIFEST_ASSET = "update.json"
+    private const val UPDATES_DIR = "updates"
+    private const val BUFFER_SIZE = 64 * 1024
+
+    private val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
+    val state: StateFlow<UpdateState> = _state.asStateFlow()
+
+    /** Whether this build can reach the private release feed at all. */
+    val isConfigured: Boolean get() = BuildConfig.UPDATE_TOKEN.isNotBlank()
+
+    /**
+     * Called at process start: if a previous run downloaded and verified an update, put the
+     * state back so the UI and install path can pick it up without downloading it again.
+     */
+    fun restorePending(context: Context) {
+        val code = Settings.pendingUpdateCode
+        val path = Settings.pendingUpdatePath
+        val name = Settings.pendingUpdateName
+        if (code <= 0) return
+        // If we are already running that version (or newer), the install succeeded and the
+        // leftover file/settings are just stale state from before the process was replaced.
+        if (code <= BuildConfig.VERSION_CODE) {
+            clearPending(context)
+            return
+        }
+        if (path != null && name != null && File(path).let { it.isFile && it.length() > 0 }) {
+            _state.value = UpdateState.ReadyToInstall(name, code)
+        } else {
+            clearPending(context)
+        }
+    }
+
+    /**
+     * Checks the latest release and, when it is newer than the running app, downloads and
+     * verifies it. Safe to call from any dispatcher; all I/O happens on [Dispatchers.IO].
+     */
+    suspend fun checkAndDownload(context: Context): Result<UpdateState> = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        if (!isConfigured) {
+            val message = "Update channel is not configured in this build."
+            _state.value = UpdateState.Unavailable(message)
+            return@withContext Result.failure(IllegalStateException(message))
+        }
+
+        _state.value = UpdateState.Checking
+        try {
+            val release = apiGetJson("$API/repos/${BuildConfig.UPDATE_OWNER}/${BuildConfig.UPDATE_REPO}/releases/latest")
+            val assets = release.optJSONArray("assets") ?: error("Release has no assets")
+            val manifestAsset = findAsset(assets, MANIFEST_ASSET)
+                ?: error("Release is missing $MANIFEST_ASSET")
+            val manifest = JSONObject(downloadText(manifestAsset))
+
+            val versionCode = manifest.getLong("versionCode")
+            val versionName = manifest.getString("versionName")
+            Settings.lastAppUpdateCheck = System.currentTimeMillis()
+
+            if (versionCode <= BuildConfig.VERSION_CODE) {
+                clearPending(app)
+                _state.value = UpdateState.UpToDate(BuildConfig.VERSION_NAME)
+                return@withContext Result.success(_state.value)
+            }
+
+            val expectedSha = manifest.getString("sha256").lowercase()
+            val existing = File(app.filesDir, "$UPDATES_DIR/update-$versionCode.apk")
+            if (existing.isFile && fileSha256(existing) == expectedSha) {
+                // Already downloaded and intact: just re-announce it.
+                Settings.setPendingUpdate(versionCode, versionName, existing.absolutePath)
+                _state.value = UpdateState.ReadyToInstall(versionName, versionCode)
+                return@withContext Result.success(_state.value)
+            }
+
+            val apkAsset = findAsset(assets, manifest.getString("apk"))
+                ?: error("Release is missing the APK asset")
+            val dir = File(app.filesDir, UPDATES_DIR).apply { mkdirs() }
+            clearStaleDownloads(app, keepCode = versionCode)
+            val part = File(dir, "update-$versionCode.apk.part")
+            part.delete()
+            val expectedSize = manifest.optLong("size", -1L)
+
+            val request = Request.Builder()
+                .url(apkAsset.getString("url"))
+                .header("Authorization", "Bearer ${BuildConfig.UPDATE_TOKEN}")
+                .header("Accept", "application/octet-stream")
+                .header("User-Agent", USER_AGENT)
+                .build()
+            val digest = MessageDigest.getInstance("SHA-256")
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) error("Download failed (HTTP ${response.code})")
+                val body = response.body
+                val total = body.contentLength().takeIf { it > 0 } ?: expectedSize
+                var downloaded = 0L
+                var lastPercent = Int.MIN_VALUE
+                part.outputStream().use { out ->
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(BUFFER_SIZE)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            out.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                            downloaded += read
+                            val percent = if (total > 0) ((downloaded * 100) / total).toInt() else -1
+                            if (percent != lastPercent) {
+                                lastPercent = percent
+                                _state.value = UpdateState.Downloading(versionName, percent)
+                            }
+                        }
+                    }
+                }
+            }
+
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            if (actualSha != expectedSha) {
+                part.delete()
+                error("Downloaded update failed its integrity check")
+            }
+            if (expectedSize > 0 && part.length() != expectedSize) {
+                part.delete()
+                error("Downloaded update has the wrong size")
+            }
+
+            verifyApk(app, part, versionCode)
+            if (!part.renameTo(existing)) {
+                part.delete()
+                error("Could not finalize the downloaded update")
+            }
+
+            Settings.setPendingUpdate(versionCode, versionName, existing.absolutePath)
+            Settings.promptedUpdateCode = 0L
+            _state.value = UpdateState.ReadyToInstall(versionName, versionCode)
+            Log.i(TAG, "update $versionName ($versionCode) downloaded and verified")
+            Result.success(_state.value)
+        } catch (e: Exception) {
+            Log.w(TAG, "update check failed: ${e.message}")
+            _state.value = UpdateState.Failed(friendlyError(e))
+            Result.failure(e)
+        }
+    }
+
+    /** Status line for the Settings sheet. */
+    fun describe(state: UpdateState): String = when (state) {
+        UpdateState.Idle ->
+            if (isConfigured) "Checks GitHub every 15 minutes while the phone is online."
+            else "Update channel is not configured in this build."
+        UpdateState.Checking -> "Checking GitHub for updates..."
+        is UpdateState.UpToDate -> "Up to date (v${state.versionName})."
+        is UpdateState.Downloading ->
+            if (state.percent >= 0) "Downloading v${state.versionName}... ${state.percent}%"
+            else "Downloading v${state.versionName}..."
+        is UpdateState.ReadyToInstall -> "Update v${state.versionName} downloaded and verified."
+        is UpdateState.Failed -> "Update failed: ${state.message}"
+        is UpdateState.Unavailable -> state.message
+    }
+
+    /**
+     * Starts a PackageInstaller session for the verified, pending APK. Must be called from a
+     * foreground activity ([UpdateInstallActivity]): the result arrives on [InstallResultReceiver].
+     */
+    fun installPending(context: Context): Result<Unit> {
+        val path = Settings.pendingUpdatePath
+        val code = Settings.pendingUpdateCode
+        val file = if (path != null) File(path) else null
+        if (file == null || !file.isFile || code <= 0) {
+            clearPending(context)
+            val message = "No downloaded update is pending"
+            _state.value = UpdateState.Failed(message)
+            return Result.failure(IllegalStateException(message))
+        }
+
+        val pm = context.packageManager
+        if (!pm.canRequestPackageInstalls()) {
+            // One-time Android permission: let MediaGrab hand installs to the system installer.
+            runCatching {
+                context.startActivity(
+                    Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        "package:${context.packageName}".toUri(),
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+            val message = "Allow \"Install unknown apps\" for MediaGrab, then tap Install again."
+            _state.value = UpdateState.Failed(message)
+            return Result.failure(IllegalStateException(message))
+        }
+
+        return runCatching {
+            val installer = pm.packageInstaller
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            params.setSize(file.length())
+            val sessionId = installer.createSession(params)
+            installer.openSession(sessionId).use { session ->
+                session.openWrite("base.apk", 0, file.length()).use { out ->
+                    file.inputStream().use { input -> input.copyTo(out, BUFFER_SIZE) }
+                    session.fsync(out)
+                }
+                val callback = android.app.PendingIntent.getBroadcast(
+                    context,
+                    sessionId,
+                    Intent(context, InstallResultReceiver::class.java)
+                        .setAction(InstallResultReceiver.ACTION_INSTALL_RESULT)
+                        .setPackage(context.packageName),
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE,
+                )
+                session.commit(callback.intentSender)
+            }
+        }.onFailure { e ->
+            Log.w(TAG, "could not start install session: ${e.message}")
+            _state.value = UpdateState.Failed(e.message ?: "Could not start the installer")
+        }
+    }
+
+    /** Called by [InstallResultReceiver] when the system installer reports an error. */
+    fun installFailed(context: Context, message: String?) {
+        _state.value = UpdateState.Failed(message ?: "The system installer rejected the update")
+    }
+
+    /** Removes the downloaded APK and forgets the pending update. */
+    fun clearPending(context: Context) {
+        Settings.clearPendingUpdate()
+        clearStaleDownloads(context, keepCode = 0)
+    }
+
+    // ---------------------------------------------------------------- internals
+
+    private fun apiGetJson(url: String): JSONObject {
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${BuildConfig.UPDATE_TOKEN}")
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", USER_AGENT)
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (response.code == 401 || response.code == 403) error("GitHub rejected the update token")
+            if (response.code == 404) error("No GitHub release has been published yet")
+            if (!response.isSuccessful) error("GitHub returned HTTP ${response.code}")
+            return JSONObject(response.body.string())
+        }
+    }
+
+    private fun downloadText(asset: JSONObject): String {
+        val request = Request.Builder()
+            .url(asset.getString("url"))
+            .header("Authorization", "Bearer ${BuildConfig.UPDATE_TOKEN}")
+            .header("Accept", "application/octet-stream")
+            .header("User-Agent", USER_AGENT)
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) error("Could not read the release manifest (HTTP ${response.code})")
+            return response.body.string()
+        }
+    }
+
+    private fun findAsset(assets: org.json.JSONArray, name: String): JSONObject? {
+        for (i in 0 until assets.length()) {
+            val asset = assets.optJSONObject(i) ?: continue
+            if (asset.optString("name") == name) return asset
+        }
+        return null
+    }
+
+    private fun clearStaleDownloads(context: Context, keepCode: Long) {
+        val dir = File(context.filesDir, UPDATES_DIR)
+        val keep = if (keepCode > 0) "update-$keepCode.apk" else null
+        dir.listFiles()?.forEach { file ->
+            if (file.name != keep) file.delete()
+        }
+    }
+
+    private fun fileSha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(BUFFER_SIZE)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Refuses anything that is not a genuine MediaGrab build signed with the same certificate
+     * as the copy already installed on the phone.
+     */
+    private fun verifyApk(context: Context, apk: File, expectedVersionCode: Long) {
+        val pm = context.packageManager
+        val archive = pm.getPackageArchiveInfo(apk.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+            ?: error("Downloaded file is not an installable APK")
+        if (archive.packageName != context.packageName) error("Update is for a different app")
+        if (PackageInfoCompat.getLongVersionCode(archive) != expectedVersionCode) {
+            error("Update version does not match the release manifest")
+        }
+        val newSigners = archive.signingInfo?.apkContentsSigners
+            ?.map { sha256(it.toByteArray()) }?.toSet().orEmpty()
+        val installedSigners = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            .signingInfo?.apkContentsSigners?.map { sha256(it.toByteArray()) }?.toSet().orEmpty()
+        if (installedSigners.isEmpty() || newSigners != installedSigners) {
+            error("Update signature does not match the installed app")
+        }
+    }
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun friendlyError(e: Exception): String = when {
+        e.message?.contains("token", ignoreCase = true) == true -> "GitHub rejected the update token"
+        e.message?.contains("release", ignoreCase = true) == true -> e.message ?: "No release found"
+        else -> e.message ?: "Unknown error"
+    }
+}

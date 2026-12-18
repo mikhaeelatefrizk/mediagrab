@@ -1,0 +1,118 @@
+name: Release
+
+# Every push to main (and every manual run) builds, signs and publishes a GitHub Release.
+# The phone's in-app updater polls releases/latest, so a release here is what rolls the new
+# version out to the phone - no cable and no PC needed.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Never let two releases race for the same versionCode / tag.
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform and build tools
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Decode release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_STORE_PASSWORD: ${{ secrets.KEYSTORE_STORE_PASSWORD }}
+          KEYSTORE_KEY_ALIAS: ${{ secrets.KEYSTORE_KEY_ALIAS }}
+          KEYSTORE_KEY_PASSWORD: ${{ secrets.KEYSTORE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::error::KEYSTORE_BASE64 secret is missing; refusing to publish a release signed with the wrong key."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 --decode > mediagrab-release.jks
+          {
+            echo "storeFile=mediagrab-release.jks"
+            echo "storePassword=$KEYSTORE_STORE_PASSWORD"
+            echo "keyAlias=$KEYSTORE_KEY_ALIAS"
+            echo "keyPassword=$KEYSTORE_KEY_PASSWORD"
+          } > keystore.properties
+
+      # run_number is monotonic per workflow, so every published version has a higher
+      # versionCode than every earlier one (+1 keeps it above the hand-built v1.0 / code 1).
+      - name: Compute version
+        id: version
+        run: |
+          CODE=$((GITHUB_RUN_NUMBER + 1))
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "name=1.0.$CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Build and lint release APK
+        env:
+          UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease lintRelease \
+            -PappVersionCode=${{ steps.version.outputs.code }} \
+            -PappVersionName=${{ steps.version.outputs.name }}
+
+      - name: Verify APK signature
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs \
+            app/build/outputs/apk/release/app-release.apk
+
+      - name: Build release assets
+        id: assets
+        run: |
+          set -euo pipefail
+          APK_NAME="mediagrab-${{ steps.version.outputs.name }}.apk"
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/$APK_NAME"
+          SHA256=$(sha256sum "dist/$APK_NAME" | awk '{print $1}')
+          SIZE=$(stat -c%s "dist/$APK_NAME")
+          jq -n \
+            --argjson versionCode "${{ steps.version.outputs.code }}" \
+            --arg versionName "${{ steps.version.outputs.name }}" \
+            --arg apk "$APK_NAME" \
+            --arg sha256 "$SHA256" \
+            --argjson size "$SIZE" \
+            '{versionCode: $versionCode, versionName: $versionName, apk: $apk, sha256: $sha256, size: $size}' \
+            > dist/update.json
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag=v${{ steps.version.outputs.name }}" >> "$GITHUB_OUTPUT"
+          cat dist/update.json
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${{ steps.assets.outputs.tag }}" \
+            "dist/${{ steps.assets.outputs.apk_name }}" \
+            "dist/update.json" \
+            --target "${{ github.sha }}" \
+            --title "MediaGrab ${{ steps.version.outputs.name }}" \
+            --notes "Automated release built from commit ${GITHUB_SHA} by GitHub Actions." \
+            --latest

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 10-11 counterpart of data_extraction_rules.xml (those versions read
+  fullBackupContent instead). Same decision: nothing app-private is worth backing up, and
+  the manifest already sets allowBackup="false".
+-->
+<full-backup-content>
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="external" path="." />
+</full-backup-content>
