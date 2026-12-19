@@ -1,6 +1,7 @@
 # One-command ship for MediaGrab:
-#   test + lint + compile androidTest -> commit -> push main -> wait for GitHub Actions ->
-#   verify the new release and its update.json.
+#   unit tests + lint + compile androidTest -> commit -> push main -> wait for GitHub
+#   Actions (which builds/signs/publishes the release) -> verify the new release and its
+#   update.json + APK hash.
 #
 # Usage:
 #   pwsh -File scripts\ship.ps1 -Message "Describe the change"
@@ -20,7 +21,13 @@ if ($Message.Trim().Length -lt 5) { throw 'Commit message is too short.' }
 
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
-Write-Host '==> Running unit tests, lint, androidTest compile and release build'
+$branch = (git rev-parse --abbrev-ref HEAD).Trim()
+if ($LASTEXITCODE -ne 0) { throw 'git rev-parse failed (is this a git repo?).' }
+if ($branch -ne 'main') {
+    throw "Refusing to ship from branch '$branch'; switch to main first (nothing was committed or pushed)."
+}
+
+Write-Host '==> Running unit tests, lint and androidTest compile'
 & .\gradlew.bat testReleaseUnitTest lintRelease compileDebugAndroidTestKotlin
 if ($LASTEXITCODE -ne 0) { throw "Gradle checks failed (exit $LASTEXITCODE); nothing was committed or pushed." }
 
@@ -49,7 +56,15 @@ if ($hasChanges) {
     git commit -m $Message
     if ($LASTEXITCODE -ne 0) { throw 'git commit failed.' }
 } else {
-    Write-Host '==> No file changes to commit; pushing HEAD if it is ahead'
+    git fetch origin main | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'git fetch failed.' }
+    $ahead = (git rev-list --count origin/main..HEAD).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'git rev-list failed.' }
+    if ([int]$ahead -eq 0) {
+        Write-Host '==> Nothing to ship: no changes and main is not ahead of origin/main.'
+        exit 0
+    }
+    Write-Host "==> No file changes to commit; pushing $ahead unpushed commit(s)"
 }
 
 Write-Host '==> Pushing main'
@@ -103,8 +118,23 @@ try {
     if ($manifest.versionName -ne $versionName) { throw "update.json versionName '$($manifest.versionName)' != '$versionName'." }
     if ([int64]$manifest.versionCode -ne [int64]($runNumber + 1)) { throw 'update.json versionCode mismatch.' }
     $apkAsset = $release.assets | Where-Object { $_.name -eq $manifest.apk } | Select-Object -First 1
-    if ($apkAsset.digest -and $apkAsset.digest -ne "sha256:$($manifest.sha256)") {
-        throw 'Release APK digest does not match update.json.'
+    if (-not $apkAsset) { throw "Release $tag has no asset named '$($manifest.apk)'." }
+    if ($apkAsset.digest) {
+        if ($apkAsset.digest -ne "sha256:$($manifest.sha256)") {
+            throw 'Release APK digest does not match update.json.'
+        }
+    } else {
+        gh release download $tag -R $repo -p $manifest.apk -D $tmp --clobber
+        if ($LASTEXITCODE -ne 0) { throw 'Could not download the release APK for hash verification.' }
+        $apkPath = Join-Path $tmp $manifest.apk
+        $actualSha = (Get-FileHash $apkPath -Algorithm SHA256).Hash.ToLower()
+        $actualSize = (Get-Item $apkPath).Length
+        if ($actualSha -ne ([string]$manifest.sha256).ToLower()) {
+            throw "Downloaded APK sha256 $actualSha != update.json $($manifest.sha256)."
+        }
+        if ($manifest.size -and $actualSize -ne [int64]$manifest.size) {
+            throw "Downloaded APK size $actualSize != update.json $($manifest.size)."
+        }
     }
     Write-Host "Shipped $tag (versionCode $($manifest.versionCode)): $($manifest.apk) $($manifest.size) bytes sha256=$($manifest.sha256)"
     Write-Host "Release: $($release.url)"

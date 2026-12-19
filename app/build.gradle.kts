@@ -23,9 +23,9 @@ val appVersionName = providers.gradleProperty("appVersionName").orNull ?: "1.0"
 // is optional (rate-limit only) and is read from the workflow's secret if one is ever set.
 val updateOwner = "mikhaeelatefrizk"
 val updateRepo = "mediagrab"
-val updateToken = (providers.environmentVariable("UPDATE_TOKEN").orNull
-    ?: providers.gradleProperty("updateToken").orNull
-    ?: "").trim()
+// Only the environment variable is read (set from the workflow secret in CI); never store a
+// token in gradle.properties or the repo.
+val updateToken = (providers.environmentVariable("UPDATE_TOKEN").orNull ?: "").trim()
 
 android {
     namespace = "com.mikhaeel.mediagrab"
@@ -175,7 +175,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
     // --- Self-update ---
-    // Periodic background check of the private GitHub release feed while the phone is online.
+    // Periodic background check of the public GitHub release feed while the phone is online.
     implementation("androidx.work:work-runtime-ktx:2.10.0")
 
     // --- Unit tests (pure Kotlin parsing/classification logic) ---

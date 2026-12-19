@@ -12,9 +12,9 @@
   - WorkManager periodic check every 15 min with network constraint, plus a throttled on-launch
     one-off (5 min gap). Checks are serialized with a Mutex (worker / launch / manual tap never
     overlap). Skips while a media download is active (`Result.retry()`).
-  - GitHub API `releases/latest` with a fine-grained read token embedded at build time from the
-    repo secret `UPDATE_TOKEN` (user's explicit choice; anyone with the APK can read releases).
-    If the secret is absent the release still builds, and its updater reports "not configured".
+  - GitHub API `releases/latest` read anonymously from the now-public repo (an optional
+    `UPDATE_TOKEN` secret, if ever set, is baked in only to raise API rate limits; builds up to
+    v1.0.6 required a token and reported "not configured" without one).
   - Verifies SHA-256 + size from `update.json`, package name, versionCode, and that the APK
     signing cert equals the installed app's cert before installing.
   - Install through PackageInstaller session (system confirmation sheet; S25 is not rooted).
@@ -23,8 +23,7 @@
   - Auto-prompt only while MainActivity is RESUMED (repeatOnLifecycle), once per version,
     never during an active download; "update ready" notification posted once per version.
 - Repo secrets configured: KEYSTORE_BASE64, KEYSTORE_STORE_PASSWORD, KEYSTORE_KEY_ALIAS,
-  KEYSTORE_KEY_PASSWORD. **UPDATE_TOKEN not set yet** (user chose "Skip self-update for now",
-  2026-12-18).
+  KEYSTORE_KEY_PASSWORD. `UPDATE_TOKEN` is not needed for the public repo (optional only).
 - Playlist architecture (added 2026-12-19, version 1.0.5): one `DownloadJob` per playlist
   entry sharing `playlistId` / `playlistTitle` / `playlistIndex` / `playlistCount`;
   `Downloads.enqueuePlaylist(...)` adds the batch atomically; each entry keeps its own retry
@@ -260,22 +259,29 @@
     before touching the network, deletes only corrupt/validation-failed parts; clears stale
     files while keeping the current `.part`; verifies APK before renaming and retries rename
     after deleting a bad target.
-  - UpdateWorker retries transient IOException network failures (up to 3 attempts, 5 min
-    linear backoff) and keeps permanent failures on the 15 min periodic cadence.
+  - UpdateWorker retries transient network failures (IOException plus typed HTTP 408/429/5xx
+    `TransientUpdateException` from API/manifest/APK downloads; rate limit 403 included) up to
+    3 attempts with 5 min linear backoff, and keeps permanent failures on the 15 min cadence.
   - Immediate checks when internet returns while the process is alive (MediaGrabApp collects
     Connectivity.online transitions -> UpdateWorker.checkNowIfDue) and on MainActivity
     onResume; schedule()/launch/foreground all share the 5 min throttle. Restoring a pending
     update at process start resets the one-per-process install prompt so a cancelled install is
     offered again on the next cold start. Auto-prompt marks the version only after
     startActivity succeeds, so blocked launches retry.
-  - release.yml: new "Verify update token secret" step fails the workflow before building
-    when UPDATE_TOKEN is missing (no more tokenless, non-updating releases); CI also compiles
-    androidTest sources (compileDebugAndroidTestKotlin).
+  - release.yml: CI compiles androidTest sources (compileDebugAndroidTestKotlin) and verifies
+    the APK signer SHA-256 equals the expected release certificate (6abdb8da...1124) before
+    publishing, so a mis-provisioned keystore cannot ship an un-installable update.
   - New scripts/ship.ps1: one command runs tests/lint/androidTest-compile, commits, pushes,
-    waits for CI, verifies the release assets + update.json version/hash. Root AGENTS.md
-    records the always-ship rule and safety rules.
-  - README updated: token mandatory, network/foreground triggers, resumable download,
-    one-time bootstrap note, 55 tests.
+    waits for CI, verifies the release assets + update.json version/hash (and APK hash when
+    the asset has no digest). Fails fast off `main`, exits cleanly when there is nothing to
+    ship. Root AGENTS.md records the always-ship rule and safety rules.
+  - README updated: public repo/no token, network/foreground triggers, resumable download,
+    one-time bootstrap note.
+  - Reviewer round fixes (2026-12-19): keep the old verified pending APK until a newer one
+    verifies; `bestKnownState` only keeps ReadyToInstall when the file still exists; reset
+    `permissionPromptedCode` on process start too; re-prompt when the media queue goes idle
+    in the foreground; manifest-first APK selection and strict device matching / grant checks
+    in install-on-phone.ps1; token only from environment (no gradle property fallback).
   - Decision (2026-12-19): user chose to make the GitHub repo **public** instead of adding
     UPDATE_TOKEN. Updater treats owner/repo as the config, sends Authorization only when
     UPDATE_TOKEN is non-blank, and reads public GitHub Releases anonymously (optional token
@@ -294,9 +300,11 @@
   + lint + local signed build + CI build only.
 
 ## Known residual risks (accepted / documented)
-- 15-min WorkManager window may cut off a very slow 90 MB download (no resume; next check
-  restarts). Updates download over metered networks too.
-- Token is extractable from the APK by design (read-only for this repo only).
+- The 15-min WorkManager window can cut off a very slow 90 MB download; the partial file is
+  resumed by the next check (HTTP Range), so progress is not lost. Updates download over
+  metered networks too.
+- The repo is public; an optional UPDATE_TOKEN, if ever baked into an APK, is extractable by
+  design (rate-limit only, read-only). No token is used by default.
 - Android's background-activity-launch rules: if the system drops the installer-confirm launch
   without throwing, the updater shows no error until the next attempt. Not observed in testing
   yet (not device-verified).

@@ -90,7 +90,7 @@ pairing code*):
 C:\Android\Sdk\platform-tools\adb.exe pair 192.168.1.x:PORT
 ```
 
-Pure parsing/classification logic has JVM unit tests (55 tests):
+Pure parsing/classification logic has JVM unit tests (57 tests):
 
 ```bash
 .\gradlew.bat testReleaseUnitTest

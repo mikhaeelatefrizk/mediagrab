@@ -112,8 +112,10 @@ object AppUpdater {
         if (path != null && name != null && File(path).let { it.isFile && it.length() > 0 }) {
             _state.value = UpdateState.ReadyToInstall(name, code)
             // A new process gets one fresh auto-prompt attempt for a pending version, so an
-            // earlier cancelled install is offered again on the next cold start.
+            // earlier cancelled install (or settings-page detour) is offered again on the
+            // next cold start.
             if (Settings.promptedUpdateCode == code) Settings.promptedUpdateCode = 0L
+            if (Settings.permissionPromptedCode == code) Settings.permissionPromptedCode = 0L
         } else {
             clearPending(context)
         }
@@ -171,7 +173,11 @@ object AppUpdater {
                 val apkAsset = findAsset(assets, manifest.getString("apk"))
                     ?: error("Release is missing the APK asset")
                 val dir = File(app.filesDir, UPDATES_DIR).apply { mkdirs() }
-                clearStaleDownloads(app, keepCode = versionCode)
+                // Keep the previously verified pending APK until this newer one is verified:
+                // if the download fails, the old update must still be installable.
+                val keepCodes = setOf(versionCode, Settings.pendingUpdateCode)
+                    .filter { it > 0 }.toSet()
+                clearStaleDownloads(app, keepCodes)
                 val part = File(dir, "update-$versionCode.apk.part")
                 val expectedSize = manifest.optLong("size", -1L)
 
@@ -200,7 +206,14 @@ object AppUpdater {
                         response = requestApk(apkUrl, 0L)
                     }
                     response.use { resp ->
-                        if (!resp.isSuccessful) error("Download failed (HTTP ${resp.code})")
+                        if (!resp.isSuccessful) {
+                            if (isTransientHttpCode(resp.code)) {
+                                throw TransientUpdateException(
+                                    "Download failed (HTTP ${resp.code}); will retry"
+                                )
+                            }
+                            error("Download failed (HTTP ${resp.code})")
+                        }
                         val append = offset > 0 && resp.code == 206
                         if (!append && offset > 0) {
                             // The server ignored Range and sent the whole file; start clean.
@@ -259,6 +272,8 @@ object AppUpdater {
                 }
 
                 Settings.setPendingUpdate(versionCode, versionName, existing.absolutePath)
+                // The new verified APK is now the pending one; drop any older APK/parts.
+                clearStaleDownloads(app, keepCodes = setOf(versionCode))
                 Settings.promptedUpdateCode = 0L
                 Settings.permissionPromptedCode = 0L
                 _state.value = UpdateState.ReadyToInstall(versionName, versionCode)
@@ -269,7 +284,7 @@ object AppUpdater {
                 // on screen; fall back to the last usable state.
                 val pendingName = Settings.pendingUpdateName
                 _state.value = when {
-                    previous is UpdateState.ReadyToInstall -> previous
+                    previous is UpdateState.ReadyToInstall && hasPendingApk() -> previous
                     pendingName != null && hasPendingApk() ->
                         UpdateState.ReadyToInstall(pendingName, Settings.pendingUpdateCode)
                     else -> UpdateState.Idle
@@ -411,7 +426,7 @@ object AppUpdater {
         // Never delete files under a check that is currently downloading into that directory.
         if (checkMutex.tryLock()) {
             try {
-                clearStaleDownloads(context, keepCode = 0)
+                clearStaleDownloads(context, keepCodes = emptySet())
             } finally {
                 checkMutex.unlock()
             }
@@ -422,7 +437,7 @@ object AppUpdater {
 
     private fun clearPendingLocked(context: Context) {
         Settings.clearPendingUpdate()
-        clearStaleDownloads(context, keepCode = 0)
+        clearStaleDownloads(context, keepCodes = emptySet())
     }
 
     /**
@@ -430,7 +445,9 @@ object AppUpdater {
      * of replacing it with a transient network error.
      */
     private fun bestKnownState(previous: UpdateState, error: Exception): UpdateState {
-        if (previous is UpdateState.ReadyToInstall) return previous
+        // Only keep the previous ReadyToInstall state if its verified APK is still on disk;
+        // the old file can disappear if the user clears storage between checks.
+        if (previous is UpdateState.ReadyToInstall && hasPendingApk()) return previous
         val name = Settings.pendingUpdateName
         if (name != null && hasPendingApk()) {
             return UpdateState.ReadyToInstall(name, Settings.pendingUpdateCode)
@@ -453,18 +470,21 @@ object AppUpdater {
             .header("User-Agent", USER_AGENT)
             .build()
         client.newCall(request).execute().use { response ->
-            if (response.code == 401) error("GitHub rejected the update token (remove or fix UPDATE_TOKEN)")
-            if (response.code == 403) {
-                if (response.header("X-RateLimit-Remaining") == "0") {
-                    error("GitHub rate limit reached; will retry on the next check")
-                }
-                error("GitHub refused access to the release feed")
+            when {
+                response.code == 401 ->
+                    error("GitHub rejected the update token (remove or fix UPDATE_TOKEN)")
+                response.code == 403 && response.header("X-RateLimit-Remaining") == "0" ->
+                    throw TransientUpdateException("GitHub rate limit reached; will retry")
+                response.code == 403 ->
+                    error("GitHub refused access to the release feed")
+                response.code == 404 ->
+                    error("No release found for ${BuildConfig.UPDATE_OWNER}/${BuildConfig.UPDATE_REPO}")
+                isTransientHttpCode(response.code) ->
+                    throw TransientUpdateException("GitHub returned HTTP ${response.code}; will retry")
+                !response.isSuccessful ->
+                    error("GitHub returned HTTP ${response.code}")
+                else -> return JSONObject(response.body.string())
             }
-            if (response.code == 404) {
-                error("No release found for ${BuildConfig.UPDATE_OWNER}/${BuildConfig.UPDATE_REPO}")
-            }
-            if (!response.isSuccessful) error("GitHub returned HTTP ${response.code}")
-            return JSONObject(response.body.string())
         }
     }
 
@@ -487,7 +507,14 @@ object AppUpdater {
             .header("User-Agent", USER_AGENT)
             .build()
         client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) error("Could not read the release manifest (HTTP ${response.code})")
+            if (!response.isSuccessful) {
+                if (isTransientHttpCode(response.code)) {
+                    throw TransientUpdateException(
+                        "Could not read the release manifest (HTTP ${response.code}); will retry"
+                    )
+                }
+                error("Could not read the release manifest (HTTP ${response.code})")
+            }
             return response.body.string()
         }
     }
@@ -500,12 +527,13 @@ object AppUpdater {
         return null
     }
 
-    private fun clearStaleDownloads(context: Context, keepCode: Long) {
+    private fun clearStaleDownloads(context: Context, keepCodes: Set<Long>) {
         val dir = File(context.filesDir, UPDATES_DIR)
-        val keep = if (keepCode > 0) {
-            setOf("update-$keepCode.apk", "update-$keepCode.apk.part")
-        } else {
-            emptySet()
+        val keep = buildSet {
+            for (code in keepCodes) {
+                add("update-$code.apk")
+                add("update-$code.apk.part")
+            }
         }
         dir.listFiles()?.forEach { file ->
             if (file.name !in keep) file.delete()

@@ -91,8 +91,16 @@ jobs:
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          "$SDK_ROOT/build-tools/36.0.0/apksigner" verify --print-certs \
-            app/build/outputs/apk/release/app-release.apk
+          CERTS=$("$SDK_ROOT/build-tools/36.0.0/apksigner" verify --print-certs \
+            app/build/outputs/apk/release/app-release.apk)
+          echo "$CERTS"
+          # The phone only accepts updates signed by the same release key. Fail CI before
+          # publishing if the keystore secret produced a different signing certificate.
+          EXPECTED="6abdb8da6f9dd233b4dd47ba5404bac7753c8ed949eaa14717a5a392c08d1124"
+          echo "$CERTS" | grep -qi "Signer #1 certificate SHA-256 digest: $EXPECTED" || {
+            echo "::error::Release APK is not signed with the expected MediaGrab release certificate."
+            exit 1
+          }
 
       - name: Build release assets
         id: assets

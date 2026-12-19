@@ -144,8 +144,17 @@ class MainActivity : ComponentActivity() {
         // finishes in the background is picked up by onResume / the next RESUMED replay.
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                AppUpdater.state.collect { state ->
-                    if (state is UpdateState.ReadyToInstall) maybePromptPendingInstall(this@MainActivity)
+                launch {
+                    AppUpdater.state.collect { state ->
+                        if (state is UpdateState.ReadyToInstall) maybePromptPendingInstall(this@MainActivity)
+                    }
+                }
+                launch {
+                    // A waiting update is not prompted while a media download is active; as
+                    // soon as the queue goes idle in the foreground, offer it again.
+                    Downloads.jobs.collect { jobs ->
+                        if (jobs.none { it.isActive }) maybePromptPendingInstall(this@MainActivity)
+                    }
                 }
             }
         }
