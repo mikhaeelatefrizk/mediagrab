@@ -195,6 +195,87 @@ class MediaInfoTest {
     }
 
     @Test
+    fun `playlist entries carry one-based original positions`() {
+        val json = """
+            {
+              "_type": "playlist",
+              "title": "Positions",
+              "extractor_key": "Youtube",
+              "entries": [
+                {"_type": "url", "id": "a", "ie_key": "Youtube", "url": "https://www.youtube.com/watch?v=a", "title": "A"},
+                {"_type": "url", "id": "b", "ie_key": "Youtube", "url": "https://www.youtube.com/watch?v=b", "title": "B"},
+                {"_type": "url", "id": "c", "ie_key": "Youtube", "url": "https://www.youtube.com/watch?v=c", "title": "C"}
+              ]
+            }
+        """.trimIndent()
+
+        val entries = MediaInfo.parse(json).playlistEntries
+        assertEquals(listOf(1, 2, 3), entries.map { it.index })
+    }
+
+    @Test
+    fun `separate video and audio stream sizes are summed`() {
+        val json = """
+            {
+              "_type": "video",
+              "id": "abc",
+              "title": "Sized Video",
+              "extractor_key": "Youtube",
+              "duration": 100,
+              "formats": [
+                {"vcodec": "avc1", "acodec": "none", "height": 1080, "ext": "mp4", "filesize": 50000000},
+                {"vcodec": "avc1", "acodec": "none", "height": 720, "ext": "mp4", "filesize": 25000000},
+                {"vcodec": "none", "acodec": "mp4a", "ext": "m4a", "abr": 128, "filesize": 4000000},
+                {"vcodec": "none", "acodec": "opus", "ext": "webm", "abr": 64, "filesize": 2000000}
+              ]
+            }
+        """.trimIndent()
+
+        val info = MediaInfo.parse(json)
+        assertEquals(54_000_000L, info.approxVideoBytes)
+        assertEquals(4_000_000L, info.approxAudioBytes)
+    }
+
+    @Test
+    fun `approximate sizes are used when exact filesize is missing`() {
+        val json = """
+            {
+              "_type": "video",
+              "id": "abc",
+              "title": "Approx Video",
+              "extractor_key": "Vimeo",
+              "formats": [
+                {"vcodec": "avc1", "acodec": "mp4a", "height": 720, "ext": "mp4", "filesize_approx": 12345678}
+              ]
+            }
+        """.trimIndent()
+
+        val info = MediaInfo.parse(json)
+        assertEquals(12_345_678L, info.approxVideoBytes)
+        // Combined-only streams must not be reported as the audio size; the UI estimates
+        // audio from duration x bitrate instead.
+        assertNull(info.approxAudioBytes)
+    }
+
+    @Test
+    fun `empty formats falls back to root filesize for video only`() {
+        val json = """
+            {
+              "_type": "video",
+              "id": "abc",
+              "title": "Root Size",
+              "extractor_key": "Generic",
+              "formats": [],
+              "filesize": 9000
+            }
+        """.trimIndent()
+
+        val info = MediaInfo.parse(json)
+        assertEquals(9000L, info.approxVideoBytes)
+        assertNull(info.approxAudioBytes)
+    }
+
+    @Test
     fun `duration formatting`() {
         assertEquals("0:05", MediaInfo.formatDuration(5.2))
         assertEquals("2:05", MediaInfo.formatDuration(125.0))

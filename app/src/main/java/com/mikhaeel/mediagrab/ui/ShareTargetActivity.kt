@@ -8,6 +8,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,7 +17,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MusicNote
@@ -24,6 +28,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -59,11 +64,15 @@ import com.mikhaeel.mediagrab.engine.AudioFormat
 import com.mikhaeel.mediagrab.engine.DownloadSpec
 import com.mikhaeel.mediagrab.engine.MediaInfo
 import com.mikhaeel.mediagrab.engine.MediaMode
+import com.mikhaeel.mediagrab.engine.PlaylistEntry
+import com.mikhaeel.mediagrab.engine.SizeEstimator
+import com.mikhaeel.mediagrab.engine.VideoProfile
 import com.mikhaeel.mediagrab.engine.YtDlpEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 /**
@@ -100,6 +109,21 @@ class ShareTargetActivity : ComponentActivity() {
     private val busy = mutableStateOf(false)
     /** The follow-up probe of the committed choice, cancelled if a newer share arrives. */
     @Volatile private var followUpProbeId: String? = null
+    /** Playlist awaiting item selection before its entries are queued. */
+    private val pendingPicker = mutableStateOf<PickerRequest?>(null)
+
+    private data class PickerRequest(
+        val url: String,
+        val playlist: MediaInfo,
+        val mode: MediaMode,
+        val options: DownloadOptions,
+    )
+
+    private data class PlaylistChoice(
+        val url: String,
+        val playlist: MediaInfo,
+        val entries: List<PlaylistEntry>,
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -109,16 +133,47 @@ class ShareTargetActivity : ComponentActivity() {
             MediaGrabTheme {
                 val current by urls
                 val working by busy
+                val picker = pendingPicker.value
                 ShareSheet(
                     urls = current,
                     busy = working,
+                    showSheet = picker == null,
                     onDismiss = { if (!working) finish() },
-                    onChoose = { mode, info ->
+                    onChoose = { mode, info, options ->
                         // Live state, not the captured composition value: two taps in one frame
                         // must not launch two enqueues.
-                        if (!busy.value) startDownloads(current, mode, info)
+                        if (!busy.value) {
+                            val first = current.firstOrNull()
+                            val chosen = info
+                            val playlistChoice = mode != MediaMode.PHOTO &&
+                                chosen != null && chosen.isPlaylist && !chosen.isPhotoOnly &&
+                                chosen.playlistEntries.isNotEmpty()
+                            if (first != null && playlistChoice) {
+                                pendingPicker.value = PickerRequest(first, chosen, mode, options)
+                            } else {
+                                startDownloads(current, mode, info, options)
+                            }
+                        }
                     },
                 )
+                if (picker != null && !working) {
+                    PlaylistPickerSheet(
+                        playlist = picker.playlist,
+                        mode = picker.mode,
+                        options = picker.options,
+                        onDismiss = { pendingPicker.value = null },
+                        onConfirm = { selected ->
+                            pendingPicker.value = null
+                            startDownloads(
+                                urls = current,
+                                mode = picker.mode,
+                                info = picker.playlist,
+                                options = picker.options,
+                                playlistChoice = PlaylistChoice(picker.url, picker.playlist, selected),
+                            )
+                        },
+                    )
+                }
             }
         }
     }
@@ -141,6 +196,7 @@ class ShareTargetActivity : ComponentActivity() {
         // when this share turns out to have no link.
         shareSerial++
         busy.value = false
+        pendingPicker.value = null
         followUpProbeId?.let { YtDlpEngine.cancel(it) }
         followUpProbeId = null
         val found = extractUrls(intent)
@@ -167,7 +223,13 @@ class ShareTargetActivity : ComponentActivity() {
         return candidates.flatMap { Urls.extractAll(it) }.distinct()
     }
 
-    private fun startDownloads(urls: List<String>, mode: MediaMode, info: MediaInfo?) {
+    private fun startDownloads(
+        urls: List<String>,
+        mode: MediaMode,
+        info: MediaInfo?,
+        options: DownloadOptions,
+        playlistChoice: PlaylistChoice? = null,
+    ) {
         // Guard on the live state: a double tap before recomposition must not enqueue twice.
         if (busy.value) return
         // Keep the sheet on screen, but swap its buttons for a "Starting..." state until
@@ -189,34 +251,32 @@ class ShareTargetActivity : ComponentActivity() {
             var playlistSkipped = 0
             var unreadPlaylists = 0
 
-            fun singleSpec(url: String, probed: MediaInfo?, singleMode: MediaMode) = DownloadSpec(
-                url = url,
-                mode = singleMode,
-                videoProfile = Settings.videoProfile.value,
-                maxHeight = Settings.maxHeightOrNull(),
-                audioFormat = Settings.audioFormat.value,
-                embedSubtitles = Settings.embedSubtitles.value,
-                expectedHeight = probed?.bestHeight,
-            )
+            fun singleSpec(url: String, probed: MediaInfo?, singleMode: MediaMode) =
+                options.spec(url, singleMode, expectedHeight = probed?.bestHeight)
 
             suspend fun addPlaylist(url: String, playlist: MediaInfo) {
-                val total = playlist.playlistEntries.size
-                val added = Downloads.enqueuePlaylist(
-                    context = app,
-                    baseSpec = DownloadSpec(
-                        url = url,
-                        mode = mode,
-                        videoProfile = Settings.videoProfile.value,
-                        maxHeight = Settings.maxHeightOrNull(),
-                        audioFormat = Settings.audioFormat.value,
-                        embedSubtitles = Settings.embedSubtitles.value,
-                    ),
-                    playlistTitle = playlist.title,
-                    thumbnail = playlist.thumbnail,
-                    entries = playlist.playlistEntries,
-                )
-                playlistItems += added
-                playlistSkipped += total - added
+                val choice = playlistChoice?.takeIf { it.url == url }
+                val entries = choice?.entries ?: playlist.playlistEntries
+                // Queue persistence and tracked-playlist JSON are file writes: keep them off
+                // the main thread so a large playlist cannot jank the sheet animation.
+                val result = withContext(Dispatchers.IO) {
+                    Downloads.enqueuePlaylist(
+                        context = app,
+                        baseSpec = options.spec(url, mode),
+                        playlistTitle = playlist.title,
+                        thumbnail = playlist.thumbnail,
+                        entries = entries,
+                        playlistUrl = url,
+                        // The picker already excluded saved entries by default; a saved item the
+                        // user deliberately ticked should be downloaded again. Unpicked playlists
+                        // (follow-up probes, multi-link shares) keep the automatic skip.
+                        skipAlreadyDownloaded = choice == null,
+                        trackedEntryUrls = playlist.playlistEntries.map { it.url },
+                        playlistTotal = playlist.playlistEntries.size,
+                    )
+                }
+                playlistItems += result.added
+                playlistSkipped += result.skipped
             }
 
             urls.forEachIndexed { index, url ->
@@ -253,12 +313,14 @@ class ShareTargetActivity : ComponentActivity() {
                     } else {
                         val photoOnly = retry?.takeIf { it.isPhotoOnly }
                         if (photoOnly != null && photoOnly.imageUrls.isNotEmpty()) {
-                            Downloads.enqueue(
-                                app,
-                                singleSpec(url, photoOnly, MediaMode.PHOTO),
-                                title = photoOnly.title.ifBlank { Urls.prettyHost(url) },
-                                thumbnail = photoOnly.thumbnail,
-                            )
+                            withContext(Dispatchers.IO) {
+                                Downloads.enqueue(
+                                    app,
+                                    singleSpec(url, photoOnly, MediaMode.PHOTO),
+                                    title = photoOnly.title.ifBlank { Urls.prettyHost(url) },
+                                    thumbnail = photoOnly.thumbnail,
+                                )
+                            }
                             singles++
                         } else {
                             unreadPlaylists++
@@ -268,19 +330,21 @@ class ShareTargetActivity : ComponentActivity() {
                 }
                 // Unprobed single links are enqueued without a floor; the engine's ladder
                 // still finds the best available for them.
-                Downloads.enqueue(
-                    app,
-                    singleSpec(url, probed, mode),
-                    title = probed?.title ?: Urls.prettyHost(url),
-                    thumbnail = probed?.thumbnail,
-                )
+                withContext(Dispatchers.IO) {
+                    Downloads.enqueue(
+                        app,
+                        singleSpec(url, probed, mode),
+                        title = probed?.title ?: Urls.prettyHost(url),
+                        thumbnail = probed?.thumbnail,
+                    )
+                }
                 singles++
             }
             val message = when {
                 playlistItems > 0 && singles == 0 && playlistSkipped == 0 && unreadPlaylists == 0 ->
                     "Downloading playlist ($playlistItems items)..."
                 playlistItems > 0 && singles == 0 && unreadPlaylists == 0 ->
-                    "Downloading playlist ($playlistItems new, $playlistSkipped already queued)..."
+                    "Downloading playlist ($playlistItems new, $playlistSkipped already saved/queued)..."
                 playlistItems > 0 && singles == 0 && unreadPlaylists > 0 ->
                     "Downloading playlist ($playlistItems items) · couldn't read another playlist"
                 playlistItems > 0 && singles > 0 && unreadPlaylists > 0 ->
@@ -290,11 +354,11 @@ class ShareTargetActivity : ComponentActivity() {
                 singles > 0 && unreadPlaylists > 0 ->
                     "Downloading $singles links · couldn't read a playlist"
                 unreadPlaylists > 0 && playlistSkipped > 0 ->
-                    "Items already queued · couldn't read another playlist"
+                    "Items already saved/queued · couldn't read another playlist"
                 unreadPlaylists > 0 ->
                     "Couldn't read that playlist. Check your connection and try again."
                 playlistSkipped > 0 ->
-                    "Those playlist items are already in the queue"
+                    "Those playlist items are already saved or queued"
                 singles == 1 -> "Downloading..."
                 else -> "Downloading $singles links..."
             }
@@ -313,13 +377,14 @@ class ShareTargetActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun ShareSheet(
     urls: List<String>,
     busy: Boolean,
+    showSheet: Boolean = true,
     onDismiss: () -> Unit,
-    onChoose: (MediaMode, MediaInfo?) -> Unit,
+    onChoose: (MediaMode, MediaInfo?, DownloadOptions) -> Unit,
 ) {
     if (urls.isEmpty()) return
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -328,18 +393,35 @@ private fun ShareSheet(
 
     // Observed, not read via .value: a StateFlow read in composition does not recompose
     // when the setting changes, and Compose lint rightly flags it.
-    val audioFormat by Settings.audioFormat.collectAsState()
+    val audioFormatSetting by Settings.audioFormat.collectAsState()
     val maxHeightSetting by Settings.maxHeight.collectAsState()
-    val cap = maxHeightSetting.takeIf { it > 0 }
+    val videoProfileSetting by Settings.videoProfile.collectAsState()
+    val embedSubtitles by Settings.embedSubtitles.collectAsState()
 
-    var info by remember(first) { mutableStateOf<MediaInfo?>(null) }
-    var probing by remember(first) { mutableStateOf(true) }
-    var probeError by remember(first) { mutableStateOf<String?>(null) }
+    // Per-share overrides: the user can pick a different quality/format for this download
+    // without changing the global Settings. Initialised from Settings each time the sheet
+    // opens for a new link.
+    // Key on the whole URL list, not just the first link: onNewIntent can replace [u1] with
+    // [u1, u2] in this singleTask activity, and remember(first) would keep the old state.
+    var chosenAudioFormat by remember(urls) { mutableStateOf(audioFormatSetting) }
+    var chosenMaxHeight by remember(urls) { mutableStateOf(maxHeightSetting) }
+    var chosenVideoProfile by remember(urls) { mutableStateOf(videoProfileSetting) }
+    val options = DownloadOptions(
+        videoProfile = chosenVideoProfile,
+        maxHeight = chosenMaxHeight.takeIf { it > 0 },
+        audioFormat = chosenAudioFormat,
+        embedSubtitles = embedSubtitles,
+    )
+    val cap = options.maxHeight
+
+    var info by remember(urls) { mutableStateOf<MediaInfo?>(null) }
+    var probing by remember(urls) { mutableStateOf(true) }
+    var probeError by remember(urls) { mutableStateOf<String?>(null) }
 
     // A processId lets us kill the yt-dlp probe if the user decides before it finishes;
     // otherwise it would run to completion and compete with the real download.
-    val probeId = remember(first) { "probe-${UUID.randomUUID()}" }
-    LaunchedEffect(first) {
+    val probeId = remember(urls) { "probe-${UUID.randomUUID()}" }
+    LaunchedEffect(urls) {
         YtDlpEngine.probe(context, first, processId = probeId)
             .onSuccess { info = it }
             .onFailure { probeError = it.message }
@@ -349,11 +431,11 @@ private fun ShareSheet(
     // A watch?v=...&list=... link carries one video and a playlist. The probe above returns
     // the single video (the historical behaviour), so probe the playlist separately, in
     // parallel, and offer downloading the whole list as an extra choice.
-    val wantPlaylistProbe = remember(first) { urls.size == 1 && Urls.isVideoInPlaylist(first) }
-    var playlistInfo by remember(first) { mutableStateOf<MediaInfo?>(null) }
-    var playlistProbing by remember(first) { mutableStateOf(wantPlaylistProbe) }
-    val playlistProbeId = remember(first) { "probepl-${UUID.randomUUID()}" }
-    LaunchedEffect(first, wantPlaylistProbe) {
+    val wantPlaylistProbe = remember(urls) { urls.size == 1 && Urls.isVideoInPlaylist(first) }
+    var playlistInfo by remember(urls) { mutableStateOf<MediaInfo?>(null) }
+    var playlistProbing by remember(urls) { mutableStateOf(wantPlaylistProbe) }
+    val playlistProbeId = remember(urls) { "probepl-${UUID.randomUUID()}" }
+    LaunchedEffect(urls, wantPlaylistProbe) {
         if (!wantPlaylistProbe) return@LaunchedEffect
         YtDlpEngine.probe(context, first, processId = playlistProbeId, forcePlaylist = true)
             .onSuccess { result ->
@@ -369,39 +451,51 @@ private fun ShareSheet(
         }
     }
 
+    val photoOnly = info?.isPhotoOnly == true
+    val primaryPlaylist = info?.takeIf {
+        it.isPlaylist && !it.isPhotoOnly && it.playlistEntries.isNotEmpty()
+    }
+    val extraPlaylist = playlistInfo?.takeIf {
+        it.isPlaylist && !it.isPhotoOnly && it.playlistEntries.isNotEmpty()
+    }
+    val awaitingPlaylist = probing && Urls.looksLikePurePlaylist(first)
+    // Age gates, private posts and deleted content are decided server-side against the
+    // viewer's account or simply no longer exist. Say so plainly instead of offering
+    // buttons that are guaranteed to fail. The probe covers the first link only, so a wall
+    // applies to a single-link share.
+    val mainWall = !probing && urls.size == 1 && primaryPlaylist == null && !photoOnly &&
+        Failures.isHardWall(probeError)
+    // An unsupported page is walled for video only: its pictures may still be reachable.
+    val unsupported = mainWall && Failures.isUnsupported(probeError)
+
     // While a committed choice is being enqueued the sheet must stay up: dismiss gestures
     // and back are ignored until the enqueue finished and the activity finishes itself.
+    // When the playlist item picker is open we hide this sheet (the composable stays in
+    // composition so probe results are not lost) instead of stacking two ModalBottomSheets.
+    if (showSheet) {
     ModalBottomSheet(onDismissRequest = { if (!busy) onDismiss() }, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 24.dp),
         ) {
             Preview(urls = urls, info = info, probing = probing, probeError = probeError)
 
-            Spacer(Modifier.height(24.dp))
+            if (!busy && !mainWall && !photoOnly && !awaitingPlaylist) {
+                Spacer(Modifier.height(14.dp))
+                QuickQualityPicker(
+                    options = options,
+                    onChange = { updated ->
+                        chosenAudioFormat = updated.audioFormat
+                        chosenMaxHeight = updated.maxHeight ?: 0
+                        chosenVideoProfile = updated.videoProfile
+                    },
+                )
+            }
 
-            val photoOnly = info?.isPhotoOnly == true
-            val primaryPlaylist = info?.takeIf {
-                it.isPlaylist && !it.isPhotoOnly && it.playlistEntries.isNotEmpty()
-            }
-            val extraPlaylist = playlistInfo?.takeIf {
-                it.isPlaylist && !it.isPhotoOnly && it.playlistEntries.isNotEmpty()
-            }
-            val awaitingPlaylist = probing && Urls.looksLikePurePlaylist(first)
-            // Age gates, private posts and deleted content are decided server-side against
-            // the viewer's account or simply no longer exist. Say so plainly instead of
-            // offering buttons that are guaranteed to fail.
-            // The probe covers the first link only, so a wall applies to a single-link share;
-            // with several links the others must still get their chance. A `watch?v&list`
-            // link whose video is walled can still have a perfectly good playlist: in that
-            // case the single-video choices give way to the message, and the playlist card
-            // below stays available.
-            val mainWall = !probing && urls.size == 1 && primaryPlaylist == null && !photoOnly &&
-                Failures.isHardWall(probeError)
-            // An unsupported page is walled for video only: its pictures may still be reachable.
-            val unsupported = mainWall && Failures.isUnsupported(probeError)
+            Spacer(Modifier.height(18.dp))
 
             when {
                 busy -> Row(verticalAlignment = Alignment.CenterVertically) {
@@ -431,14 +525,22 @@ private fun ShareSheet(
                     BigChoiceButton(
                         icon = Icons.Filled.Image,
                         label = if (count > 1) "Save $count photos" else "Save photo",
-                        onClick = { onChoose(MediaMode.PHOTO, info) },
+                        onClick = { onChoose(MediaMode.PHOTO, info, options) },
                     )
                 }
 
                 primaryPlaylist != null -> Column {
                     val count = primaryPlaylist.playlistEntries.size
+                    val videoEst = SizeEstimator.estimatePlaylist(
+                        primaryPlaylist.playlistEntries, MediaMode.VIDEO,
+                        options.maxHeight, options.videoProfile, options.audioFormat,
+                    )
+                    val audioEst = SizeEstimator.estimatePlaylist(
+                        primaryPlaylist.playlistEntries, MediaMode.AUDIO,
+                        options.maxHeight, options.videoProfile, options.audioFormat,
+                    )
                     Text(
-                        "Download the whole playlist",
+                        "Choose items next · ${count} items",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -447,35 +549,59 @@ private fun ShareSheet(
                         BigChoiceButton(
                             icon = Icons.Filled.Videocam,
                             label = "Video",
-                            sublabel = "$count items",
-                            onClick = { onChoose(MediaMode.VIDEO, primaryPlaylist) },
+                            sublabel = buildString {
+                                append("$count items")
+                                videoEst?.let { append(" · ~${SizeEstimator.formatBytes(it)}") }
+                            },
+                            onClick = { onChoose(MediaMode.VIDEO, primaryPlaylist, options) },
                             modifier = Modifier.weight(1f),
                         )
                         BigChoiceButton(
                             icon = Icons.Filled.MusicNote,
                             label = "Audio",
-                            sublabel = "$count items",
-                            onClick = { onChoose(MediaMode.AUDIO, primaryPlaylist) },
+                            sublabel = buildString {
+                                append("$count items")
+                                audioEst?.let { append(" · ~${SizeEstimator.formatBytes(it)}") }
+                            },
+                            onClick = { onChoose(MediaMode.AUDIO, primaryPlaylist, options) },
                             modifier = Modifier.weight(1f),
                         )
                     }
                 }
 
                 else -> Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    // The promise on the button must respect the user's resolution cap.
+                    // The promise on the button must respect the chosen resolution cap.
                     val offered = info?.bestHeight?.let { best -> cap?.let { minOf(best, it) } ?: best }
+                    val videoEst = info?.let {
+                        SizeEstimator.estimate(
+                            MediaMode.VIDEO, it.durationSeconds, it.bestHeight, cap,
+                            options.videoProfile, options.audioFormat, it.approxVideoBytes,
+                        )
+                    }
+                    val audioEst = info?.let {
+                        SizeEstimator.estimate(
+                            MediaMode.AUDIO, it.durationSeconds, it.bestHeight, cap,
+                            options.videoProfile, options.audioFormat, it.approxAudioBytes,
+                        )
+                    }
                     BigChoiceButton(
                         icon = Icons.Filled.Videocam,
                         label = "Video",
-                        sublabel = offered?.let { "up to ${it}p" } ?: "best quality",
-                        onClick = { onChoose(MediaMode.VIDEO, info) },
+                        sublabel = listOfNotNull(
+                            offered?.let { "up to ${it}p" } ?: "best quality",
+                            videoEst?.let { "~${SizeEstimator.formatBytes(it)}" },
+                        ).joinToString(" · "),
+                        onClick = { onChoose(MediaMode.VIDEO, info, options) },
                         modifier = Modifier.weight(1f),
                     )
                     BigChoiceButton(
                         icon = Icons.Filled.MusicNote,
                         label = "Audio",
-                        sublabel = audioFormat.extension.ifBlank { "original" }.uppercase(),
-                        onClick = { onChoose(MediaMode.AUDIO, info) },
+                        sublabel = listOfNotNull(
+                            options.audioFormat.extension.ifBlank { "original" }.uppercase(),
+                            audioEst?.let { "~${SizeEstimator.formatBytes(it)}" },
+                        ).joinToString(" · "),
+                        onClick = { onChoose(MediaMode.AUDIO, info, options) },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -487,8 +613,7 @@ private fun ShareSheet(
                 Spacer(Modifier.height(16.dp))
                 PlaylistOptionCard(
                     playlist = extraPlaylist,
-                    audioFormat = audioFormat,
-                    cap = cap,
+                    options = options,
                     onChoose = onChoose,
                 )
             } else if (wantPlaylistProbe && playlistProbing && !probing) {
@@ -526,10 +651,14 @@ private fun ShareSheet(
                         (!mainWall && !photoOnly && (primaryPlaylist == null || hasPictures) &&
                             (hasPictures || (probeError != null && !playlistLike)))
                     when {
-                        photoOnly && !mainWall -> TextButton(onClick = { onChoose(MediaMode.VIDEO, info) }) {
+                        photoOnly && !mainWall -> TextButton(onClick = {
+                            onChoose(MediaMode.VIDEO, info, options)
+                        }) {
                             Text("Try as video instead")
                         }
-                        offerPhotos -> TextButton(onClick = { onChoose(MediaMode.PHOTO, info) }) {
+                        offerPhotos -> TextButton(onClick = {
+                            onChoose(MediaMode.PHOTO, info, options)
+                        }) {
                             Text("Save pictures instead")
                         }
                         else -> Spacer(Modifier.width(1.dp))
@@ -539,16 +668,89 @@ private fun ShareSheet(
             }
         }
     }
+    }
+}
+
+/** Compact per-share quality/format overrides, without touching global Settings. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun QuickQualityPicker(
+    options: DownloadOptions,
+    onChange: (DownloadOptions) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        Text(
+            "Video quality",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(4.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(0 to "Best", 2160 to "4K", 1080 to "1080p", 720 to "720p").forEach { (value, label) ->
+                FilterChip(
+                    selected = (options.maxHeight ?: 0) == value,
+                    onClick = { onChange(options.copy(maxHeight = value.takeIf { it > 0 })) },
+                    label = { Text(label) },
+                )
+            }
+            FilterChip(
+                selected = options.videoProfile == VideoProfile.COMPATIBLE,
+                onClick = {
+                    onChange(
+                        options.copy(
+                            videoProfile = if (options.videoProfile == VideoProfile.COMPATIBLE) {
+                                VideoProfile.BEST
+                            } else {
+                                VideoProfile.COMPATIBLE
+                            },
+                        )
+                    )
+                },
+                label = { Text("H.264") },
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Audio format",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(4.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AudioFormat.entries.forEach { format ->
+                FilterChip(
+                    selected = options.audioFormat == format,
+                    onClick = { onChange(options.copy(audioFormat = format)) },
+                    label = {
+                        Text(
+                            when (format) {
+                                AudioFormat.M4A_BEST -> "M4A"
+                                AudioFormat.MP3_320 -> "MP3 320"
+                                AudioFormat.ORIGINAL -> "Original"
+                            }
+                        )
+                    },
+                )
+            }
+        }
+    }
 }
 
 @Composable
 private fun PlaylistOptionCard(
     playlist: MediaInfo,
-    audioFormat: AudioFormat,
-    cap: Int?,
-    onChoose: (MediaMode, MediaInfo?) -> Unit,
+    options: DownloadOptions,
+    onChoose: (MediaMode, MediaInfo?, DownloadOptions) -> Unit,
 ) {
     val count = playlist.playlistEntries.size
+    val videoEst = SizeEstimator.estimatePlaylist(
+        playlist.playlistEntries, MediaMode.VIDEO,
+        options.maxHeight, options.videoProfile, options.audioFormat,
+    )
+    val audioEst = SizeEstimator.estimatePlaylist(
+        playlist.playlistEntries, MediaMode.AUDIO,
+        options.maxHeight, options.videoProfile, options.audioFormat,
+    )
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -572,20 +774,32 @@ private fun PlaylistOptionCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            val estimates = listOfNotNull(
+                videoEst?.let { "Video ~${SizeEstimator.formatBytes(it)}" },
+                audioEst?.let { "Audio ~${SizeEstimator.formatBytes(it)}" },
+            ).joinToString(" · ")
+            if (estimates.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    estimates,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
-                    onClick = { onChoose(MediaMode.VIDEO, playlist) },
+                    onClick = { onChoose(MediaMode.VIDEO, playlist, options) },
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text(cap?.let { "Video ≤${it}p" } ?: "Video", maxLines = 1)
+                    Text(options.maxHeight?.let { "Video ≤${it}p" } ?: "Video", maxLines = 1)
                 }
                 OutlinedButton(
-                    onClick = { onChoose(MediaMode.AUDIO, playlist) },
+                    onClick = { onChoose(MediaMode.AUDIO, playlist, options) },
                     modifier = Modifier.weight(1f),
                 ) {
                     Text(
-                        "Audio ${audioFormat.extension.ifBlank { "orig" }.uppercase()}",
+                        "Audio ${options.audioFormat.extension.ifBlank { "orig" }.uppercase()}",
                         maxLines = 1,
                     )
                 }

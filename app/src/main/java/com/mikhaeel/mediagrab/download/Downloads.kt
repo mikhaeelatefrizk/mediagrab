@@ -6,11 +6,16 @@ import android.net.Uri
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.mikhaeel.mediagrab.core.Connectivity
+import com.mikhaeel.mediagrab.core.Diagnostics
+import com.mikhaeel.mediagrab.core.DownloadHistory
 import com.mikhaeel.mediagrab.core.FailureKind
 import com.mikhaeel.mediagrab.core.Failures
 import com.mikhaeel.mediagrab.core.JobStore
 import com.mikhaeel.mediagrab.core.MediaStoreWriter
 import com.mikhaeel.mediagrab.core.Notifications
+import com.mikhaeel.mediagrab.core.Naming
+import com.mikhaeel.mediagrab.core.Settings
+import com.mikhaeel.mediagrab.core.TrackedPlaylists
 import com.mikhaeel.mediagrab.engine.DownloadSpec
 import com.mikhaeel.mediagrab.engine.MediaMode
 import com.mikhaeel.mediagrab.engine.PlaylistEntry
@@ -27,6 +32,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -96,7 +104,24 @@ object Downloads {
     private val _jobs = MutableStateFlow<List<DownloadJob>>(emptyList())
     val jobs: StateFlow<List<DownloadJob>> = _jobs.asStateFlow()
 
+    private val _paused = MutableStateFlow(false)
+    val paused: StateFlow<Boolean> = _paused.asStateFlow()
+
+    private var networkObserver: Job? = null
+
     @Volatile private var appContext: Context? = null
+
+    /** Result of one playlist enqueue: what was added and why entries were skipped. */
+    data class PlaylistEnqueueResult(
+        val added: Int,
+        val skippedQueued: Int,
+        val skippedDownloaded: Int,
+    ) {
+        val skipped: Int get() = skippedQueued + skippedDownloaded
+    }
+
+    private fun networkAllowed(): Boolean =
+        Connectivity.isOnline() && (!Settings.wifiOnly.value || Connectivity.isUnmetered())
 
     // ------------------------------------------------------------------ lifecycle
 
@@ -109,6 +134,8 @@ object Downloads {
     fun restore(context: Context) {
         val app = context.applicationContext
         appContext = app
+        _paused.value = Settings.queuePaused.value
+        startNetworkObserver(app)
         if (_jobs.value.isNotEmpty()) return
 
         val saved = JobStore.load(app)
@@ -117,10 +144,30 @@ object Downloads {
 
         val resumable = saved.filter { !it.isTerminal }
         Log.i(TAG, "restored ${saved.size} job(s), ${resumable.size} unfinished")
-        if (resumable.isEmpty()) return
+        Diagnostics.event(TAG, "restored ${saved.size} job(s), ${resumable.size} unfinished, paused=${_paused.value}")
+        if (resumable.isEmpty() || _paused.value) return
 
         startService(app)
         resumable.forEach { job -> launchWorker(app, job.id) }
+    }
+
+    /**
+     * Resumes work automatically when the network becomes usable under the current policy
+     * (Wi-Fi returns, the phone reconnects after a pause, or Wi-Fi-only is turned off).
+     * Workers parked inside [waitForNetwork] wake themselves; this observer covers jobs
+     * parked by [pauseForSystemLimit] or [enforceNetworkPolicy] whose workers were detached.
+     */
+    private fun startNetworkObserver(app: Context) {
+        if (networkObserver?.isActive == true) return
+        networkObserver = scope.launch {
+            combine(
+                Connectivity.online,
+                Connectivity.unmetered,
+                Settings.wifiOnly,
+            ) { online, unmetered, wifiOnly -> online && (!wifiOnly || unmetered) }
+                .distinctUntilChanged()
+                .collect { allowed -> if (allowed) resumeIfNeeded(app) }
+        }
     }
 
     /**
@@ -129,8 +176,17 @@ object Downloads {
      */
     private fun launchWorker(app: Context, id: String) {
         // Registration is under queueLock so a finishing old worker cannot delete the work
-        // directory between registration and the new worker's first mkdirs().
+        // directory between registration and the new worker's first mkdirs(). While the
+        // queue is manually paused jobs stay queued without a coroutine; resumeAll() starts
+        // them later. Network policy is enforced inside the worker (it parks itself), so a
+        // job without a usable connection still gets its worker when started.
+        if (_paused.value) return
         synchronized(queueLock) {
+            if (_paused.value) return
+            // Several callers check "not in running" outside this lock (enqueue, resume,
+            // restore, the network observer). Without a guarded insert two workers could
+            // own the same job id and run two yt-dlp processes into one work directory.
+            if (running.containsKey(id)) return
             val worker = scope.launch(start = CoroutineStart.LAZY) { run(app, id) }
             running[id] = worker
             worker.start()
@@ -147,11 +203,89 @@ object Downloads {
     fun resumeIfNeeded(context: Context) {
         val app = context.applicationContext
         appContext = app
+        startNetworkObserver(app)
+        if (_paused.value || !networkAllowed()) return
         val stalled = _jobs.value.filter { it.isActive && it.id !in running.keys }
         if (stalled.isEmpty()) return
         Log.i(TAG, "resuming ${stalled.size} parked download(s)")
         startService(app)
         stalled.forEach { job -> launchWorker(app, job.id) }
+    }
+
+    /** Pauses every unfinished transfer; resumes only when the user taps Resume all. */
+    fun pauseAll(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        if (_paused.value) return
+        Settings.setQueuePaused(true)
+        _paused.value = true
+        synchronized(queueLock) {
+            _jobs.value.filter { it.isActive && it.status != JobStatus.SAVING }.forEach { job ->
+                running.remove(job.id)?.cancel()
+                activeProcesses.remove(job.id)?.let { YtDlpEngine.cancel(it) }
+            }
+            _jobs.update { list ->
+                list.map {
+                    if (it.isActive && it.status != JobStatus.SAVING) it.copy(
+                        status = JobStatus.WAITING,
+                        statusLine = "Paused",
+                        resumeAt = 0L,
+                    ) else it
+                }
+            }
+        }
+        persist()
+        Diagnostics.event(TAG, "queue paused by user")
+    }
+
+    /** Resumes everything paused by [pauseAll] (or queued while paused). */
+    fun resumeAll(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        startNetworkObserver(app)
+        if (!_paused.value) {
+            resumeIfNeeded(app)
+            return
+        }
+        Settings.setQueuePaused(false)
+        _paused.value = false
+        val active = _jobs.value.filter { it.isActive }
+        if (active.isEmpty()) return
+        startService(app)
+        active.filter { it.id !in running.keys }.forEach { job -> launchWorker(app, job.id) }
+        Diagnostics.event(TAG, "queue resumed by user (${active.size} active job(s))")
+    }
+
+    /**
+     * Called when Wi-Fi-only is switched on while a metered network is active: interrupts
+     * running transfers and parks them until an unmetered network returns. The connectivity
+     * observer calls [resumeIfNeeded] as soon as Wi-Fi comes back.
+     */
+    fun enforceNetworkPolicy() {
+        if (!Settings.wifiOnly.value || Connectivity.isUnmetered()) return
+        var parked = 0
+        synchronized(queueLock) {
+            _jobs.value.filter { it.isActive && it.status != JobStatus.SAVING }.forEach { job ->
+                running.remove(job.id)?.cancel()
+                activeProcesses.remove(job.id)?.let { YtDlpEngine.cancel(it) }
+                parked++
+            }
+            if (parked > 0) {
+                _jobs.update { list ->
+                    list.map {
+                        if (it.isActive && it.status != JobStatus.SAVING) it.copy(
+                            status = JobStatus.WAITING,
+                            statusLine = "Waiting for Wi-Fi",
+                            resumeAt = 0L,
+                        ) else it
+                    }
+                }
+            }
+        }
+        if (parked > 0) {
+            persist()
+            Diagnostics.event(TAG, "parked $parked job(s) for Wi-Fi-only policy")
+        }
     }
 
     /**
@@ -164,20 +298,23 @@ object Downloads {
      * parked by Android's six-hour limit never came back.
      */
     fun pauseForSystemLimit() {
-        val active = _jobs.value.filter { it.isActive }
+        // A job already SAVING is copying bytes into MediaStore and cannot be interrupted;
+        // detaching its worker here used to leave it SAVING forever (the final COMPLETED
+        // mutation requires ownership). Let that copy finish under the service, and do not
+        // touch the manual pause flag - only the user clears that.
         synchronized(queueLock) {
-            active.forEach { job ->
+            _jobs.value.filter { it.isActive && it.status != JobStatus.SAVING }.forEach { job ->
                 running.remove(job.id)?.cancel()
                 activeProcesses.remove(job.id)?.let { YtDlpEngine.cancel(it) }
             }
-        }
-        _jobs.update { list ->
-            list.map {
-                if (it.isActive) it.copy(
-                    status = JobStatus.WAITING,
-                    statusLine = "Paused by Android - open the app to continue",
-                    resumeAt = 0L,
-                ) else it
+            _jobs.update { list ->
+                list.map {
+                    if (it.isActive && it.status != JobStatus.SAVING) it.copy(
+                        status = JobStatus.WAITING,
+                        statusLine = "Paused by Android - open the app to continue",
+                        resumeAt = 0L,
+                    ) else it
+                }
             }
         }
         persist()
@@ -195,25 +332,31 @@ object Downloads {
     ): String {
         val app = context.applicationContext
         appContext = app
+        startNetworkObserver(app)
 
         val id = UUID.randomUUID().toString()
         synchronized(queueLock) {
             _jobs.value.firstOrNull { !it.isTerminal && it.spec.url == spec.url && it.spec.mode == spec.mode }
                 ?.let { return it.id }
 
+            val pausedNow = _paused.value
             _jobs.update { current ->
                 current + DownloadJob(
                     id = id,
                     spec = spec,
                     title = title.ifBlank { spec.url },
                     thumbnail = thumbnail,
+                    status = if (pausedNow) JobStatus.WAITING else JobStatus.QUEUED,
+                    statusLine = if (pausedNow) "Paused" else "Queued",
                 )
             }
             persist()
         }
 
-        startService(app)
-        launchWorker(app, id)
+        if (!_paused.value) {
+            startService(app)
+            launchWorker(app, id)
+        }
         return id
     }
 
@@ -232,12 +375,24 @@ object Downloads {
         playlistTitle: String,
         thumbnail: String?,
         entries: List<PlaylistEntry>,
-    ): Int {
-        if (entries.isEmpty()) return 0
+        playlistUrl: String? = null,
+        skipAlreadyDownloaded: Boolean = true,
+        track: Boolean = true,
+        trackedEntryUrls: Collection<String>? = null,
+        playlistTotal: Int? = null,
+    ): PlaylistEnqueueResult {
+        if (entries.isEmpty()) return PlaylistEnqueueResult(0, 0, 0)
         val app = context.applicationContext
         appContext = app
+        startNetworkObserver(app)
         val playlistId = UUID.randomUUID().toString()
         val total = entries.size
+        // Prefix width follows the whole playlist the user saw, not the picked subset, so a
+        // 182-item list picked as items 1-10 still names files "001 - ...", "002 - ...".
+        val prefixSize = maxOf(playlistTotal ?: 0, total, entries.maxOfOrNull { it.index } ?: 0)
+        val pausedNow = _paused.value
+        var skippedQueued = 0
+        var skippedDownloaded = 0
         var added = 0
 
         synchronized(queueLock) {
@@ -247,26 +402,38 @@ object Downloads {
                 .map { it.spec.url to it.spec.mode }
                 .toMutableSet()
             val newJobs = mutableListOf<DownloadJob>()
-            entries.forEachIndexed { index, entry ->
+            entries.forEachIndexed { position, entry ->
                 val key = entry.url to baseSpec.mode
-                if (!activeKeys.add(key)) return@forEachIndexed
+                if (!activeKeys.add(key)) {
+                    skippedQueued++
+                    return@forEachIndexed
+                }
+                if (skipAlreadyDownloaded && DownloadHistory.isDownloaded(entry.url, baseSpec.mode)) {
+                    skippedDownloaded++
+                    return@forEachIndexed
+                }
+                val originalIndex = entry.index.takeIf { it > 0 } ?: (position + 1)
                 val spec = baseSpec.copy(
                     url = entry.url,
                     expectedHeight = null,
-                    playlistIndex = index + 1,
-                    playlistSize = total,
+                    playlistIndex = originalIndex,
+                    playlistSize = prefixSize,
                 )
                 val fallbackTitle = entry.title.isBlank() || entry.titleIsFallback
                 newJobs += DownloadJob(
                     id = UUID.randomUUID().toString(),
                     spec = spec,
-                    title = entry.title.ifBlank { "Item ${index + 1}" },
+                    title = entry.title.ifBlank { "Item $originalIndex" },
                     thumbnail = entry.thumbnail ?: thumbnail,
                     playlistId = playlistId,
                     playlistTitle = playlistTitle.ifBlank { "Playlist" },
-                    playlistIndex = index + 1,
+                    playlistIndex = originalIndex,
+                    // The card counts the jobs actually queued for this download, while the
+                    // filename prefix keeps the original playlist width/position.
                     playlistCount = total,
                     titleIsPlaceholder = fallbackTitle,
+                    status = if (pausedNow) JobStatus.WAITING else JobStatus.QUEUED,
+                    statusLine = if (pausedNow) "Paused" else "Queued",
                 )
             }
             if (newJobs.isNotEmpty()) {
@@ -277,10 +444,29 @@ object Downloads {
         }
 
         if (added > 0) {
-            startService(app)
-            _jobs.value.filter { it.playlistId == playlistId }.forEach { launchWorker(app, it.id) }
+            if (track && !playlistUrl.isNullOrBlank()) {
+                TrackedPlaylists.track(
+                    context = app,
+                    url = playlistUrl,
+                    title = playlistTitle.ifBlank { "Playlist" },
+                    thumbnail = thumbnail,
+                    mode = baseSpec.mode,
+                    videoProfile = baseSpec.videoProfile,
+                    maxHeight = baseSpec.maxHeight,
+                    audioFormat = baseSpec.audioFormat,
+                    embedSubtitles = baseSpec.embedSubtitles,
+                    // The baseline is the whole playlist the user saw, not just the subset
+                    // queued: deliberately deselected items must not pop up as "new" later.
+                    entryUrls = trackedEntryUrls ?: entries.map { it.url },
+                )
+            }
+            Diagnostics.event(TAG, "enqueued playlist '$playlistTitle': added=$added skippedQueued=$skippedQueued skippedDownloaded=$skippedDownloaded")
+            if (!_paused.value) {
+                startService(app)
+                _jobs.value.filter { it.playlistId == playlistId }.forEach { launchWorker(app, it.id) }
+            }
         }
-        return added
+        return PlaylistEnqueueResult(added, skippedQueued, skippedDownloaded)
     }
 
     fun cancel(id: String, notify: Boolean = true) {
@@ -369,15 +555,15 @@ object Downloads {
         // and the fresh worker starts normally) or runs after it (it sees the non-terminal job,
         // cancels the lazy worker and leaves the job CANCELLED) - never QUEUED without a worker.
         // Lock order is notifyLock -> queueLock, consistent with cancel/removePlaylist.
+        startNetworkObserver(app)
         val worker = synchronized(notifyLock) {
             val w = synchronized(queueLock) {
-                val nw = scope.launch(start = CoroutineStart.LAZY) { run(app, id) }
-                running[id] = nw
+                val pausedNow = _paused.value
                 _jobs.update { list ->
                     list.map {
                         if (it.id == id) it.copy(
-                            status = JobStatus.QUEUED,
-                            statusLine = "Queued",
+                            status = if (pausedNow) JobStatus.WAITING else JobStatus.QUEUED,
+                            statusLine = if (pausedNow) "Paused" else "Queued",
                             progress = 0f,
                             attempts = 0,
                             resumeAt = 0L,
@@ -388,14 +574,22 @@ object Downloads {
                         ) else it
                     }
                 }
-                nw
+                if (!pausedNow) {
+                    val nw = scope.launch(start = CoroutineStart.LAZY) { run(app, id) }
+                    running[id] = nw
+                    nw
+                } else {
+                    null
+                }
             }
             job.playlistId?.let { notifiedPlaylists.remove(it) }
             w
         }
         persist()
-        startService(app)
-        worker.start()
+        if (worker != null) {
+            startService(app)
+            worker.start()
+        }
     }
 
     /**
@@ -434,6 +628,85 @@ object Downloads {
         if (wasActive && playlistId != null) {
             appContext?.let { ctx -> maybeNotifyPlaylist(ctx, playlistId) }
         }
+    }
+
+    /**
+     * Moves the row containing [id] one step up or down in the on-screen queue (playlists
+     * move as a whole group). Waiting workers for queued jobs are restarted in the new
+     * order, so the change affects which transfers take the next free slot, not just the UI;
+     * already-running transfers are left alone.
+     */
+    fun move(id: String, up: Boolean): Boolean {
+        var moved = false
+        var queuedToRestart: List<String> = emptyList()
+        synchronized(queueLock) {
+            val rows = jobRows(_jobs.value)
+            val index = rows.indexOfFirst { row -> row.any { it.id == id } }
+            if (index < 0) return@synchronized
+            val target = if (up) index + 1 else index - 1
+            if (target !in rows.indices) return@synchronized
+            val nextRows = rows.toMutableList()
+            val row = nextRows.removeAt(index)
+            nextRows.add(target, row)
+            // Reorder by id against the latest list inside _jobs.update: progress/log
+            // updates do not take queueLock and must not be overwritten by this snapshot.
+            _jobs.update { current ->
+                val byId = current.associateBy { it.id }
+                nextRows.flatMap { r -> r.mapNotNull { byId[it.id] } }
+            }
+            moved = true
+            // Only workers still waiting for a slot (their job is still QUEUED) are
+            // restarted. Their work dir is empty/non-terminal so the old worker's finally
+            // leaves it alone; the replacement worker is registered cleanly below.
+            queuedToRestart = _jobs.value
+                .filter { it.status == JobStatus.QUEUED && running.containsKey(it.id) }
+                .map { it.id }
+            queuedToRestart.forEach { running.remove(it)?.cancel() }
+        }
+        if (!moved) return false
+        persist()
+        if (!_paused.value) {
+            appContext?.let { ctx ->
+                startService(ctx)
+                val ids = queuedToRestart.toSet()
+                // Also relaunch any active job that somehow has no worker (defensive: the
+                // QUEUED -> RUNNING transition in run() is serialized under queueLock, so
+                // the id list should already be exact).
+                priorityJobIds(_jobs.value)
+                    .filter { jobId ->
+                        if (running.containsKey(jobId)) return@filter false
+                        if (jobId in ids) return@filter true
+                        val job = _jobs.value.firstOrNull { it.id == jobId } ?: return@filter false
+                        job.isActive && (job.status == JobStatus.QUEUED || job.status == JobStatus.RUNNING)
+                    }
+                    .forEach { launchWorker(ctx, it) }
+            }
+        }
+        return true
+    }
+
+    /** Groups jobs into UI rows (singles and playlists) in queue-list order. */
+    private fun jobRows(jobs: List<DownloadJob>): List<List<DownloadJob>> {
+        val rows = LinkedHashMap<String, MutableList<DownloadJob>>()
+        for (job in jobs) {
+            val key = job.playlistId?.let { "p:$it" } ?: "j:${job.id}"
+            rows.getOrPut(key) { mutableListOf() }.add(job)
+        }
+        return rows.values.toList()
+    }
+
+    /** Job ids in on-screen priority order (top row first), playlists in entry order. */
+    private fun priorityJobIds(jobs: List<DownloadJob>): List<String> {
+        val order = mutableListOf<String>()
+        for (row in jobRows(jobs).asReversed()) {
+            val ordered = if (row.firstOrNull()?.playlistId != null) {
+                row.sortedBy { it.playlistIndex }
+            } else {
+                row
+            }
+            ordered.forEach { order += it.id }
+        }
+        return order
     }
 
     /**
@@ -486,8 +759,17 @@ object Downloads {
                 val job = _jobs.value.firstOrNull { it.id == id } ?: return
                 if (job.status == JobStatus.CANCELLED) return
 
-                // Park *before* taking a slot, never while holding one.
-                if (!Connectivity.isOnline()) {
+                // Park *before* taking a slot, never while holding one. A manual pause parks
+                // too (the worker normally is not launched while paused, but a pause racing
+                // a launch can land here).
+                if (_paused.value) {
+                    if (!mutateOwned(id, self) {
+                            it.copy(status = JobStatus.WAITING, statusLine = "Paused", resumeAt = 0L)
+                        }) return
+                    persist()
+                    return
+                }
+                if (!networkAllowed()) {
                     waitForNetwork(id, offlineStreak, self)
                     continue
                 }
@@ -500,9 +782,12 @@ object Downloads {
                 val outcome = gate.withPermit {
                     // Cancellation and supersession are checked inside the permit too: a
                     // worker detached between the loop check and here must not overwrite
-                    // the state its Cancel just set.
-                    coroutineContext.ensureActive()
-                    if (!mutateOwned(id, self) {
+                    // the state its Cancel just set. The transition itself takes queueLock
+                    // so pauseAll/move (which snapshot statuses while holding it) either
+                    // see QUEUED and detach this worker, or see RUNNING and leave it alone.
+                    val started = synchronized(queueLock) {
+                        coroutineContext.ensureActive()
+                        mutateOwned(id, self) {
                             it.copy(
                                 status = JobStatus.RUNNING,
                                 statusLine = if (it.attempts > 0) "Retrying" else "Starting",
@@ -510,9 +795,9 @@ object Downloads {
                                 resumeAt = 0L,
                                 error = null,
                             )
-                        }) {
-                        throw CancellationException("superseded")
+                        }
                     }
+                    if (!started) throw CancellationException("superseded")
                     persist()
                     workDir.mkdirs()
                     // Register the process id under queueLock together with an ownership
@@ -705,17 +990,24 @@ object Downloads {
 
     /** Publishes the finished files into the user's library. */
     private fun publish(context: Context, id: String, files: List<File>, owner: Job) {
-        if (!mutateIfLive(id, owner) {
+        // Enter SAVING under queueLock: pauseAll/enforceNetworkPolicy/pauseForSystemLimit take
+        // that lock to decide which workers to detach and skip SAVING jobs. Without the lock
+        // a worker could become SAVING right after their snapshot and be cancelled while the
+        // status update leaves it SAVING forever.
+        val beganSaving = synchronized(queueLock) {
+            mutateIfLive(id, owner) {
                 it.copy(status = JobStatus.SAVING, statusLine = "Saving to your library", progress = 100f)
             }
-        ) return
+        }
+        if (!beganSaving) return
+        persist()
         val job = _jobs.value.firstOrNull { it.id == id } ?: return
 
         val uris = mutableListOf<Uri>()
         val names = mutableListOf<String>()
         var saveError: String? = null
         for (file in files) {
-            MediaStoreWriter.publish(context, file, job.spec.mode)
+            MediaStoreWriter.publish(context, file, job.spec.mode, job.playlistTitle)
                 .onSuccess { uris.add(it.uri); names.add(it.displayName) }
                 .onFailure { e ->
                     saveError = e.message ?: "Could not save ${file.name}"
@@ -748,8 +1040,13 @@ object Downloads {
                 title = displayTitle,
                 titleIsPlaceholder = false,
                 status = JobStatus.COMPLETED,
-                statusLine = if (uris.size > 1) "Saved ${uris.size} files to ${MediaStoreWriter.ALBUM}"
-                else "Saved to ${MediaStoreWriter.ALBUM}",
+                statusLine = run {
+                    val dest = Settings.outputFolderLabel.value
+                        ?: job.playlistTitle?.takeIf { it.isNotBlank() }?.let { Naming.folderName(it) }
+                            ?.let { "${MediaStoreWriter.ALBUM}/$it" }
+                        ?: MediaStoreWriter.ALBUM
+                    if (uris.size > 1) "Saved ${uris.size} files to $dest" else "Saved to $dest"
+                },
                 progress = 100f,
                 outputUris = uris,
                 outputNames = names,
@@ -757,7 +1054,11 @@ object Downloads {
             )
         }
         persist()
-        if (done) notifyDone(context, id)
+        if (done) {
+            DownloadHistory.mark(context, job.spec.url, job.spec.mode)
+            Diagnostics.event(TAG, "completed '${job.title}' (${job.spec.mode})")
+            notifyDone(context, id)
+        }
     }
 
     /**
@@ -774,6 +1075,7 @@ object Downloads {
         if (!lastSelfHeal.compareAndSet(previous, now)) return false
 
         log("site may have changed - updating the download engine and retrying")
+        Diagnostics.event(TAG, "self-heal: updating engine after extraction failure")
         return updateEngine(context)
             .onSuccess { log("engine updated: $it") }
             .onFailure { log("engine update failed: ${it.message}") }
@@ -812,11 +1114,28 @@ object Downloads {
      * is guarded by worker [owner]: a Cancel landing just before the park must win.
      */
     private suspend fun waitForNetwork(id: String, streak: Int, owner: Job) {
-        if (!mutateOwned(id, owner) {
-                it.copy(status = JobStatus.WAITING, statusLine = "Waiting for a connection", resumeAt = 0L)
-            }) return
-        persist()
-        Connectivity.awaitOnline()
+        while (true) {
+            val wifiOnly = Settings.wifiOnly.value
+            val online = Connectivity.isOnline()
+            val allowed = online && (!wifiOnly || Connectivity.isUnmetered())
+            if (allowed) break
+            val line = when {
+                !online -> "Waiting for a connection"
+                wifiOnly && !Connectivity.isUnmetered() -> "Waiting for Wi-Fi"
+                else -> "Waiting for a connection"
+            }
+            if (!mutateOwned(id, owner) {
+                    it.copy(status = JobStatus.WAITING, statusLine = line, resumeAt = 0L)
+                }) return
+            persist()
+            // Wake on connectivity changes, unmetered-capability changes, or the user
+            // toggling Wi-Fi-only off, then re-evaluate the policy in the loop.
+            combine(
+                Connectivity.online,
+                Connectivity.unmetered,
+                Settings.wifiOnly,
+            ) { o, u, w -> o && (!w || u) }.first { it }
+        }
         if (!mutateOwned(id, owner) { it.copy(statusLine = "Reconnecting") }) return
         delay(OFFLINE_GRACE_MS shl minOf(streak, OFFLINE_GRACE_MAX_DOUBLINGS))
     }
@@ -827,7 +1146,10 @@ object Downloads {
             it.copy(status = JobStatus.FAILED, statusLine = "Failed", error = message)
         }
         persist()
-        if (changed) notifyDone(context, id)
+        if (changed) {
+            Diagnostics.event(TAG, "failed job $id ($kind): $message")
+            notifyDone(context, id)
+        }
     }
 
     private fun notifyDone(context: Context, id: String) {

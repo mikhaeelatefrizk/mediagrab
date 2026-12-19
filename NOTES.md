@@ -46,6 +46,96 @@
   from the "Save pictures instead" escape hatch; share sheet stays up with "Starting..." while
   enqueue/follow-up probe completes.
 
+- Feature pass (2026-12-19, unreleased at first, targeting 1.0.6 / code 6 locally):
+  - **Playlist item picker** (`ui/PlaylistPicker.kt`): per-item ticks, Select all / Clear,
+    numeric From/To range (1-based playlist positions), Saved/Queued badges, and a
+    "Skip already downloaded/queued" toggle default ON (saved items start unchecked+locked
+    until toggled off; queued items always locked because enqueue dedups). Live size estimate
+    for the selection. Used by ShareTargetActivity and the MainActivity paste path; tracked
+    new-items check reuses it with only the fresh entries. Subset selection keeps original
+    playlist positions for filename prefixes (`PlaylistEntry.index`, `spec.playlistIndex/
+    playlistSize`) while the card count is the number actually queued.
+  - **Organized output**: `Naming.folderName` sanitizes playlist titles (control chars,
+    `/\:*?"<>|`, collapsed whitespace, trimmed dots/spaces, max 80, Windows reserved names
+    suffixed `_`, fallback "Playlist"). `MediaStoreWriter.publish(..., playlistTitle)` writes
+    `Movies|Music|Pictures/MediaGrab/<folder>` (RELATIVE_PATH) and sets `"album"` metadata on
+    audio/video; custom SAF trees create the same playlist subfolder (lookup/create guarded
+    by `folderLock` so two concurrent entries cannot split a playlist into `Title (1)`).
+  - **Download history**: `DownloadHistory` (SharedPreferences `mediagrab_history`, key
+    `MODE|url`, LinkedHashSet capped 5000, async apply). Marked on publish completion;
+    `enqueuePlaylist` skips saved entries when `skipAlreadyDownloaded=true`, counts
+    `skippedQueued`/`skippedDownloaded`. Picker-confirmed entries pass `false` so a
+    deliberately ticked saved item is downloaded again.
+  - **Tracked playlists**: `TrackedPlaylists` (AtomicFile `files/tracked_playlists.json`,
+    StateFlow, identity `(url, mode)`, cap 200 by oldest createdAt, unions known URLs on
+    track, replaces on `updateChecked(updateKnown=true)`). `enqueuePlaylist(playlistUrl=
+    ..., trackedEntryUrls=full list)` auto-tracks after adding >=1 job; baseline is the whole
+    playlist shown, not just the selected subset. Home section lists tracked playlists with
+    Check for new items / Remove; check probes `forcePlaylist=true`, diffs against knownUrls,
+    refreshes metadata (no baseline change when new items are found), shows picker of fresh
+    entries; confirming queues selected entries with `track=false` and replaces knownUrls
+    with `baseKnown + selected` so unselected new items stay new; dismissing changes nothing;
+    "No new items" updates baseline to the current list. No background polling.
+  - **Wi-Fi-only**: `Settings.wifiOnly` (persisted, default false), `Connectivity.unmetered`
+    (NOT_METERED capability), `Downloads.networkAllowed()`; workers park "Waiting for Wi-Fi"
+    for both pre-attempt checks and offline classification, and `waitForNetwork` wakes on
+    combine(online, unmetered, wifiOnly) then re-evaluates. `enforceNetworkPolicy()` parks
+    active non-SAVING jobs when toggled on while metered. A network observer coroutine in
+    Downloads re-launches detached parked jobs when policy becomes allowed; runs inside the
+    FGS so Wi-Fi return resumes automatically.
+  - **Size estimates**: `SizeEstimator` uses extractor-reported sizes (best video-only +
+    best audio-only, else combined, else root filesize/filesize_approx) for single items, or
+    duration x typical bitrate for the mode/height/profile/format. Playlist estimates sum
+    entry durations x bitrate (flat probes have no formats). UI always prefixes `~`.
+  - **Per-share quality/format**: ShareSheet holds local `DownloadOptions` (videoProfile,
+    maxHeight, audioFormat, embedSubtitles) initialised from Settings, with chips for
+    Best/4K/1080p/720p, H.264 toggle, M4A/MP3 320/Original. Never writes Settings. The
+    chosen options flow into single jobs, playlist baseSpec, picker estimates and picker
+    enqueue; `addPlaylist` skips saved only when the picker was not used.
+  - **Queue controls**: `Settings.queuePaused` + `Downloads._paused`; `pauseAll` persists,
+    cancels active non-SAVING workers, marks WAITING "Paused"; `resumeAll` clears flag,
+    starts service and launches active jobs not running. `DownloadService.serviceNeeded`
+    ignores manually paused jobs except SAVING so the FGS/wake lock stop while paused.
+    Enqueue/retry while paused create park-state jobs without workers/service.
+    `Downloads.move(id, up)` reorders whole rows (playlists move as a group) in `_jobs` and
+    restarts only QUEUED workers in new priority order (top of screen = last row of `_jobs`).
+  - **Custom SAF folder**: `Settings.outputTreeUri/outputFolderLabel`, OpenDocumentTree +
+    takePersistableUriPermission; MediaStoreWriter writes via DocumentsContract into the tree
+    (playlist subfolder too); reset clears Settings and releases permission. Errors are
+    surfaced as job save failures.
+  - **Cookies**: `Cookies` stores Netscape cookies.txt in `noBackupFilesDir/cookies.txt`
+    (max 5 MB + 1 streaming check, strict 7-tab-field validation incl. `#HttpOnly_` and
+    comments/BOM, temp file + atomic move, 0600 best effort, never logs). yt-dlp gets
+    `--cookies <path>` only while the file exists (`baseRequest(context, url)` used by probe,
+    download, images). Settings UI import/replace/remove with warning text; diagnostics never
+    read it.
+  - **Diagnostics**: `Diagnostics` installs a process-wide uncaught-exception handler writing
+    `files/diagnostics/crash-<ts>.txt` (max 5, 512 KB each) before delegating to the previous
+    handler; rotating sanitized `events.log` (128 KB x2); `buildReport` bounded to 200 KB
+    with sections for versions/device, extra (engine/js-runtime), settings, queue counts,
+    unfinished job titles/errors/logs (no spec URLs), event tail, crash files; redacts
+    `UPDATE_TOKEN` defensively. Settings has "Export diagnostics..." via CreateDocument.
+    Events logged for app start, engine ready/init failure, self-heal, queue pause/resume,
+    Wi-Fi parking, playlist enqueue, completion, failures, folder/cookies changes.
+  - **Tests**: +unit tests Naming(5), SizeEstimator(6), Cookies(7), DownloadHistory(6),
+    TrackedPlaylists(5), MediaInfo sizes/index(+4) -> 55 total. +androidTest
+    CookiesInstrumentedTest(5), DownloadHistoryInstrumentedTest(4),
+    TrackedPlaylistsInstrumentedTest(1), DiagnosticsInstrumentedTest(3),
+    SettingsStateInstrumentedTest(2) -> 15 on-device tests; `testInstrumentationRunner`
+    AndroidJUnitRunner, deps androidx.test.ext:junit 1.2.1 + androidx.test:runner 1.6.2.
+    Debug variant has `.debug` applicationId so `connectedDebugAndroidTest` never touches
+    the release app; Gradle uninstalls both test APKs after the run.
+  - Reviewer subagent rounds on this pass: see Verification.
+  - Post-review fixes: queue state transitions QUEUED->RUNNING and RUNNING->SAVING under
+    `queueLock`, `move()` defensive worker relaunch; cookie import Result unwrapped on IO,
+    BOM stripped before storing, stale temp sweep, `@Synchronized`; diagnostics report
+    redacts raw http(s) URLs (plus token); picker selection stable across queue changes
+    and range matches displayed original positions; ShareSheet keyed on whole URL list,
+    hidden (kept composed) while picker sheet is open, enqueues on IO; tracked checks
+    try/finally + removal guard + one-at-a-time + IO writes; knownUrls capped at 5000;
+    MediaInfo audio estimate never uses a combined video+audio stream; DownloadHistory
+    canonicalizes YouTube link spellings; DownloadService `timedOut` guard after FGS timeout.
+
 ## Device facts (verified over adb)
 - S25: `SM-S931B` (pa1q), Android 17 / API 37, serial `RFCY80LWG7V`, bootloader green (unrooted).
   Wireless debugging mDNS instance `adb-RFCY80LWG7V-HJmsCN._adb-tls-connect._tcp` (endpoint moved
@@ -126,6 +216,25 @@ NOT VERIFIED end to end on device yet because no token-bearing release has been 
 - NOT VERIFIED on device: auto-update end to end (no token-bearing build); playlist
   cancellation/retry mid-run and mixed-image-host carousel on a playlist were covered by code
   review/unit tests only, not tapped through on the phone.
+- 2026-12-19 v1.0.6 pass (local): `testReleaseUnitTest lintRelease compileDebugAndroidTestKotlin`
+  -> BUILD SUCCESSFUL, 55 unit tests / 0 failures, lint 0 errors; `assembleRelease
+  -PappVersionCode=6 -PappVersionName=1.0.6` -> APK 106,624,641 bytes. Instrumentation suite
+  previously passed 11 tests on S25; S25 wireless debugging went offline afterwards
+  (`adb devices`/`adb mdns services` empty), so the 4 tests added since (URL redaction, cookie
+  BOM storage, youtu.be history key, Settings state) and the v1.0.6 release build are NOT yet
+  on-device verified.
+- 2026-12-19 reviewer round 2 on v1.0.6: no Critical/Important findings. Minor fixes applied:
+  case-insensitive URL redaction (plus uppercase test case), `move()` reorders by id via
+  `_jobs.update` so concurrent progress is not lost, unconditional missing-worker relaunch in
+  `move()` when not paused, removed dead combined-audio branch in MediaInfo, picker toggle
+  preserves manual ticks, tracked check no longer closes a paste picker (toast instead),
+  Settings test tearDown restores paused state correctly, documented 5000 knownUrls limit.
+  Left as-is: ShareTarget toast wording when picker skips queued items, SAF folder lookup
+  O(n^2) for very large playlists, cleaned/unknown-saved marker while picker open.
+  Final local build: `testReleaseUnitTest lintRelease compileDebugAndroidTestKotlin
+  assembleRelease -PappVersionCode=6 -PappVersionName=1.0.6` -> BUILD SUCCESSFUL, 55 unit
+  tests / 0 failures, lint 0 errors, APK 106,625,461 bytes signed CN=MediaGrab digest
+  6abdb8da...1124.
 
 ## Known residual risks (accepted / documented)
 - 15-min WorkManager window may cut off a very slow 90 MB download (no resume; next check
@@ -134,10 +243,9 @@ NOT VERIFIED end to end on device yet because no token-bearing release has been 
 - Android's background-activity-launch rules: if the system drops the installer-confirm launch
   without throwing, the updater shows no error until the next attempt. Not observed in testing
   yet (not device-verified).
-- Playlists have no per-entry picker; playlist entries are probed flat, so there is no
-  per-entry quality floor (each entry takes the best first working client offers, still
-  respecting the resolution cap). Very long playlists can hit Android's six-hour background
-  cap and resume when the app is opened.
+- Playlist entries are probed flat, so there is no per-entry quality floor (each entry takes
+  the best first working client offers, still respecting the resolution cap). Very long
+  playlists can hit Android's six-hour background cap and resume when the app is opened.
 - During one on-device run the home screen did not visibly refresh with the new playlist card
   until the app was force-stopped/restarted; the same flow then updated live repeatedly when
   retested (and persisted correctly in all runs). Root cause was not reproduced; watch for it.

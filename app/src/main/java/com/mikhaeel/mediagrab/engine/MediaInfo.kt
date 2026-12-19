@@ -13,6 +13,8 @@ data class PlaylistEntry(
     val uploader: String? = null,
     /** True when the extractor gave no title and [title] is the "Item N" placeholder. */
     val titleIsFallback: Boolean = false,
+    /** 1-based position in the original playlist; 0 when unknown. */
+    val index: Int = 0,
 )
 
 /**
@@ -37,6 +39,10 @@ data class MediaInfo(
     val isPlaylist: Boolean = false,
     /** The entries of a playlist, in playlist order. Empty for single items. */
     val playlistEntries: List<PlaylistEntry> = emptyList(),
+    /** Extractor-reported size of the best video(+audio) choice, when formats included it. */
+    val approxVideoBytes: Long? = null,
+    /** Extractor-reported size of the best audio stream, when formats included it. */
+    val approxAudioBytes: Long? = null,
 ) {
     val bestHeight: Int? get() = availableHeights.maxOrNull()
 
@@ -99,6 +105,15 @@ data class MediaInfo(
             val value = optDouble(key, Double.NaN)
             return value.takeIf { !it.isNaN() && it > 0 }
         }
+
+        private fun JSONObject.optPositiveLong(key: String): Long? {
+            if (!has(key) || isNull(key)) return null
+            val value = optLong(key, -1L)
+            return value.takeIf { it > 0 }
+        }
+
+        private fun formatSize(node: JSONObject): Long? =
+            node.optPositiveLong("filesize") ?: node.optPositiveLong("filesize_approx")
 
         /**
          * Highest-resolution thumbnail on a node. For an image post this *is* the photo,
@@ -165,6 +180,7 @@ data class MediaInfo(
                                 thumbnail = bestThumbnail(e),
                                 uploader = e.optStringOrNull("uploader") ?: e.optStringOrNull("channel"),
                                 titleIsFallback = entryTitle == null,
+                                index = i + 1,
                             )
                         )
                     }
@@ -184,6 +200,15 @@ data class MediaInfo(
             var hasAudio = false
             val heights = mutableSetOf<Int>()
             val images = mutableListOf<String>()
+            // Size candidates from real format metadata (single videos). A video-only and an
+            // audio-only stream are summed; a combined stream is the fallback; an audio-only
+            // post prefers its audio stream. Playlist flat entries carry no formats here.
+            var bestVideoOnlyBytes: Long? = null
+            var bestVideoOnlyScore = -1L
+            var bestAudioOnlyBytes: Long? = null
+            var bestAudioOnlyScore = -1L
+            var bestCombinedBytes: Long? = null
+            var bestCombinedScore = -1L
 
             // Walk every entry, not just the first: an Instagram carousel arrives as a
             // playlist with one entry per slide, and we want all of the pictures.
@@ -223,6 +248,37 @@ data class MediaInfo(
                         hasAudio = true
                         nodeHasMedia = true
                     }
+
+                    val size = formatSize(f)
+                    if (size != null && (hasV || hasA)) {
+                        val height = f.optInt("height", 0)
+                        val fps = f.optDouble("fps", 0.0).takeIf { !it.isNaN() } ?: 0.0
+                        val abr = f.optDouble("abr", 0.0).takeIf { !it.isNaN() } ?: 0.0
+                        val tbr = f.optDouble("tbr", 0.0).takeIf { !it.isNaN() } ?: 0.0
+                        when {
+                            hasV && hasA -> {
+                                val score = height * 100_000L + (fps * 100).toLong()
+                                if (score > bestCombinedScore) {
+                                    bestCombinedScore = score
+                                    bestCombinedBytes = size
+                                }
+                            }
+                            hasV -> {
+                                val score = height * 100_000L + (fps * 100).toLong()
+                                if (score > bestVideoOnlyScore) {
+                                    bestVideoOnlyScore = score
+                                    bestVideoOnlyBytes = size
+                                }
+                            }
+                            hasA -> {
+                                val score = (abr * 10_000 + tbr * 100).toLong()
+                                if (score > bestAudioOnlyScore) {
+                                    bestAudioOnlyScore = score
+                                    bestAudioOnlyBytes = size
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // An image post carries no formats at all; yt-dlp puts the real full-size
@@ -239,6 +295,16 @@ data class MediaInfo(
                 ?: primary.optStringOrNull("thumbnail")
                 ?: bestThumbnail(primary)
 
+            val rootSize = formatSize(root) ?: formatSize(primary)
+            val approxVideoBytes = (bestVideoOnlyBytes?.let { v ->
+                bestAudioOnlyBytes?.let { a -> v + a } ?: bestCombinedBytes
+            }) ?: bestCombinedBytes ?: rootSize
+            // Never use a combined video+audio stream as the AUDIO estimate: `-x` extracts a
+            // much smaller audio file, so let the UI fall back to its bitrate model instead.
+            // Only an audio-only post (no video stream) may treat its root size as audio.
+            val approxAudioBytes = bestAudioOnlyBytes
+                ?: if (!hasVideo && hasAudio) rootSize else null
+
             return MediaInfo(
                 title = root.optStringOrNull("title") ?: primary.optStringOrNull("title") ?: "media",
                 extractorKey = extractorKey,
@@ -254,6 +320,8 @@ data class MediaInfo(
                 availableHeights = heights.sortedDescending(),
                 isPlaylist = isPlaylistType,
                 playlistEntries = playlistEntries,
+                approxVideoBytes = approxVideoBytes,
+                approxAudioBytes = approxAudioBytes,
             )
         }
     }

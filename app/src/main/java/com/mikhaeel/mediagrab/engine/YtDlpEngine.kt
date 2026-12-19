@@ -2,6 +2,7 @@ package com.mikhaeel.mediagrab.engine
 
 import android.content.Context
 import android.util.Log
+import com.mikhaeel.mediagrab.core.Cookies
 import com.mikhaeel.mediagrab.core.EngineChannel
 import com.mikhaeel.mediagrab.core.FailureKind
 import com.mikhaeel.mediagrab.core.Failures
@@ -158,7 +159,7 @@ object YtDlpEngine {
         for (attempt in attemptPlan(url).distinctBy { it.extractorArgs }) {
             try {
                 jobContext.ensureActive()
-                val request = baseRequest(url).apply {
+                val request = baseRequest(context, url).apply {
                     addOption("--dump-single-json")
                     addOption("--flat-playlist")
                     if (forcePlaylist) addOption("--yes-playlist") else addOption("--no-playlist")
@@ -269,7 +270,7 @@ object YtDlpEngine {
         for (attempt in distinctRungs(spec)) {
             try {
                 jobContext.ensureActive()
-                val request = buildDownloadRequest(spec, destination, attempt)
+                val request = buildDownloadRequest(context, spec, destination, attempt)
                 applyAttempt(request, attempt)
 
                 val floor = spec.qualityFloor()?.takeIf { attempt.enforceFloor }
@@ -355,7 +356,7 @@ object YtDlpEngine {
         val jobContext = coroutineContext
         return@withContext try {
             jobContext.ensureActive()
-            val request = baseRequest(url).apply {
+            val request = baseRequest(context, url).apply {
                 addOption("--ignore-no-formats-error")
                 addOption("--skip-download")
                 addOption("--write-thumbnail")
@@ -440,13 +441,19 @@ object YtDlpEngine {
 
     // ---------------------------------------------------------------- request building
 
-    private fun baseRequest(url: String): YoutubeDLRequest = YoutubeDLRequest(url).apply {
+    private fun baseRequest(context: Context, url: String): YoutubeDLRequest = YoutubeDLRequest(url).apply {
         // Never read a user config file; the app's behaviour must be fully predictable.
         addOption("--ignore-config")
         addOption("--no-mtime")
         addOption("--retries", "10")
         addOption("--fragment-retries", "10")
         addOption("--socket-timeout", "30")
+        // Optional user-supplied account cookies (age-gated / private posts). The file lives
+        // in app-private no-backup storage and is never logged; omitting it keeps the
+        // anonymous path identical to before.
+        if (Cookies.isPresent(context)) {
+            addOption("--cookies", Cookies.file(context).absolutePath)
+        }
     }
 
     /**
@@ -485,11 +492,12 @@ object YtDlpEngine {
     }
 
     private fun buildDownloadRequest(
+        context: Context,
         spec: DownloadSpec,
         destination: File,
         attempt: Attempt,
     ): YoutubeDLRequest =
-        baseRequest(spec.url).apply {
+        baseRequest(context, spec.url).apply {
             addOption("-P", destination.absolutePath)
             addOption("--no-overwrites")
             addOption("--no-playlist")

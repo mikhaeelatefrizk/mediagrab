@@ -2,10 +2,13 @@ package com.mikhaeel.mediagrab.core
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
+import androidx.core.net.toUri
 import com.mikhaeel.mediagrab.engine.MediaMode
 import java.io.File
 
@@ -15,31 +18,59 @@ import java.io.File
  *
  * yt-dlp needs a real writable path, and scoped storage forbids writing into the public
  * media folders directly, so downloads land in app-private storage first and are copied
- * here afterwards.
+ * here afterwards. When the user chose a custom folder with Android's folder picker (SAF),
+ * files are written there instead; playlist entries go into a sanitized subfolder named
+ * after the playlist in both modes so several playlists never mix.
  */
 object MediaStoreWriter {
 
     private const val TAG = "MediaStoreWriter"
     const val ALBUM = "MediaGrab"
+    private val folderLock = Any()
 
     data class Published(val uri: Uri, val displayName: String, val relativePath: String)
 
-    fun publish(context: Context, file: File, mode: MediaMode): Result<Published> = runCatching {
+    fun publish(
+        context: Context,
+        file: File,
+        mode: MediaMode,
+        playlistTitle: String? = null,
+    ): Result<Published> = runCatching {
         val mime = mimeOf(file)
         val kind = classify(mime, mode)
+        val folder = playlistTitle
+            ?.takeIf { it.isNotBlank() }
+            ?.let { Naming.folderName(it) }
 
+        val tree = Settings.outputTreeUri.value
+        if (!tree.isNullOrBlank()) {
+            publishToTree(context, tree.toUri(), file, mime, folder)
+        } else {
+            publishToMediaStore(context, file, mime, kind, folder)
+        }
+    }
+
+    private fun publishToMediaStore(
+        context: Context,
+        file: File,
+        mime: String,
+        kind: Kind,
+        folder: String?,
+    ): Published {
         val collection = when (kind) {
             Kind.VIDEO -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             Kind.AUDIO -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             Kind.IMAGE -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         }
-
         val baseDir = when (kind) {
             Kind.VIDEO -> Environment.DIRECTORY_MOVIES
             Kind.AUDIO -> Environment.DIRECTORY_MUSIC
             Kind.IMAGE -> Environment.DIRECTORY_PICTURES
         }
-        val relativePath = "$baseDir/$ALBUM"
+        val relativePath = buildString {
+            append(baseDir).append('/').append(ALBUM)
+            if (folder != null) append('/').append(folder)
+        }
 
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
@@ -47,6 +78,12 @@ object MediaStoreWriter {
             put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
             // IS_PENDING hides a half-written file from the Gallery until we finish.
             put(MediaStore.MediaColumns.IS_PENDING, 1)
+            if (folder != null && kind != Kind.IMAGE) {
+                // Album metadata lets music players group a playlist even when the user
+                // browses by album instead of by folder. "album" exists on both Audio and
+                // Video columns; using the literal avoids version-specific constants.
+                put("album", folder)
+            }
         }
 
         val resolver = context.contentResolver
@@ -70,7 +107,125 @@ object MediaStoreWriter {
         }
 
         Log.i(TAG, "published ${file.name} -> $relativePath")
-        Published(uri, file.name, relativePath)
+        return Published(uri, file.name, relativePath)
+    }
+
+    /**
+     * Writes into the persisted SAF tree chosen in Settings. Creates the playlist folder
+     * when absent, copies with a pending-safe pattern (delete the partial document on any
+     * failure) and reports a clear error when the permission or folder disappeared.
+     */
+    private fun publishToTree(
+        context: Context,
+        treeUri: Uri,
+        file: File,
+        mime: String,
+        folder: String?,
+    ): Published {
+        val resolver = context.contentResolver
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }
+            .getOrElse { error("The custom save folder is unavailable - pick it again in Settings") }
+        val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+        // Two entries of one playlist can finish together (MAX_CONCURRENT = 2). Serialize the
+        // lookup/create so the provider never sees two concurrent mkdirs for the same folder
+        // (which would turn the second one into "Title (1)" and split the playlist).
+        val parentUri = if (folder != null) synchronized(folderLock) {
+            findChildDirectory(resolver, treeUri, rootUri, folder)
+                ?: runCatching {
+                    DocumentsContract.createDocument(
+                        resolver,
+                        rootUri,
+                        DocumentsContract.Document.MIME_TYPE_DIR,
+                        folder,
+                    )
+                }.getOrNull()
+                ?: error("Could not create the playlist folder \"$folder\" in the custom save location")
+        } else {
+            rootUri
+        }
+
+        val docUri = runCatching {
+            DocumentsContract.createDocument(resolver, parentUri, mime, file.name)
+        }.getOrNull() ?: error("Could not create ${file.name} in the custom save location")
+
+        try {
+            resolver.openOutputStream(docUri, "w")?.use { out ->
+                file.inputStream().use { input -> input.copyTo(out, DEFAULT_BUFFER_SIZE * 8) }
+            } ?: error("could not open output stream for $docUri")
+        } catch (e: Exception) {
+            runCatching { DocumentsContract.deleteDocument(resolver, docUri) }
+            throw e
+        }
+
+        val label = Settings.outputFolderLabel.value?.takeIf { it.isNotBlank() } ?: "Custom folder"
+        val relativePath = if (folder != null) "$label/$folder" else label
+        Log.i(TAG, "published ${file.name} -> $relativePath (custom folder)")
+        return Published(docUri, file.name, relativePath)
+    }
+
+    private fun findChildDirectory(
+        resolver: android.content.ContentResolver,
+        treeUri: Uri,
+        parentUri: Uri,
+        displayName: String,
+    ): Uri? = runCatching {
+        val parentId = DocumentsContract.getDocumentId(parentUri)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val mime = cursor.getString(2)
+                val name = cursor.getString(1)
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR && name == displayName) {
+                    return DocumentsContract.buildDocumentUriUsingTree(treeUri, cursor.getString(0))
+                }
+            }
+        }
+        null
+    }.getOrNull()
+
+    /** Best-effort human-readable name for a freshly picked SAF tree. */
+    fun describeTree(context: Context, treeUri: Uri): String {
+        return runCatching {
+            val resolver = context.contentResolver
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            val name = resolver.query(
+                docUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+            name?.takeIf { it.isNotBlank() }
+                ?: treeUri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                ?: "Custom folder"
+        }.getOrDefault("Custom folder")
+    }
+
+    /** Persists read/write access to the selected tree across reboots. */
+    fun takeTreePermission(context: Context, treeUri: Uri): Boolean = runCatching {
+        context.contentResolver.takePersistableUriPermission(
+            treeUri,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+        )
+        true
+    }.getOrDefault(false)
+
+    /** Drops persisted access when the user returns to the default MediaStore location. */
+    fun releaseTreePermission(context: Context, uriString: String) {
+        runCatching {
+            context.contentResolver.releasePersistableUriPermission(
+                uriString.toUri(),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
     }
 
     private enum class Kind { VIDEO, AUDIO, IMAGE }

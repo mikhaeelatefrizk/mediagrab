@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -47,6 +48,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Delete
@@ -98,18 +101,25 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import coil.compose.AsyncImage
 import com.mikhaeel.mediagrab.BuildConfig
+import com.mikhaeel.mediagrab.core.Cookies
+import com.mikhaeel.mediagrab.core.Diagnostics
 import com.mikhaeel.mediagrab.core.EngineChannel
 import com.mikhaeel.mediagrab.core.FailureKind
 import com.mikhaeel.mediagrab.core.Failures
 import com.mikhaeel.mediagrab.core.JsRuntime
+import com.mikhaeel.mediagrab.core.MediaStoreWriter
 import com.mikhaeel.mediagrab.core.Settings
+import com.mikhaeel.mediagrab.core.TrackedPlaylist
+import com.mikhaeel.mediagrab.core.TrackedPlaylists
 import com.mikhaeel.mediagrab.core.Urls
 import com.mikhaeel.mediagrab.download.DownloadJob
 import com.mikhaeel.mediagrab.download.Downloads
 import com.mikhaeel.mediagrab.download.JobStatus
 import com.mikhaeel.mediagrab.engine.AudioFormat
 import com.mikhaeel.mediagrab.engine.DownloadSpec
+import com.mikhaeel.mediagrab.engine.MediaInfo
 import com.mikhaeel.mediagrab.engine.MediaMode
+import com.mikhaeel.mediagrab.engine.PlaylistEntry
 import com.mikhaeel.mediagrab.engine.VideoProfile
 import com.mikhaeel.mediagrab.engine.YtDlpEngine
 import com.mikhaeel.mediagrab.update.AppUpdater
@@ -230,16 +240,35 @@ private object EngineUpdater {
     }
 }
 
+private data class PendingPicker(
+    val url: String,
+    val playlist: MediaInfo,
+    val mode: MediaMode,
+    val options: DownloadOptions,
+)
+
+private data class TrackedNewItems(
+    val tracked: TrackedPlaylist,
+    val current: MediaInfo,
+    val fresh: List<PlaylistEntry>,
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val jobs by Downloads.jobs.collectAsState()
+    val paused by Downloads.paused.collectAsState()
+    val tracked by TrackedPlaylists.playlists.collectAsState()
     var url by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var expandedPlaylists by remember { mutableStateOf(setOf<String>()) }
+    var pendingPicker by remember { mutableStateOf<PendingPicker?>(null) }
+    var newItems by remember { mutableStateOf<TrackedNewItems?>(null) }
+    var checkingTrackedId by remember { mutableStateOf<String?>(null) }
+    val rows = remember(jobs, expandedPlaylists) { buildHomeRows(jobs, expandedPlaylists) }
 
     // Downloads run in a foreground service; without this permission on Android 13+ the
     // progress notification is silently suppressed. Asked once, ever; the battery prompt is
@@ -265,9 +294,89 @@ private fun HomeScreen() {
         val link = Urls.extractFirst(url) ?: return
         scope.launch {
             busy = true
-            probeAndEnqueue(context, link, mode)
+            var openedPicker = false
+            probeAndEnqueue(context, link, mode) { playlist ->
+                openedPicker = true
+                newItems = null
+                pendingPicker = PendingPicker(
+                    url = link,
+                    playlist = playlist,
+                    mode = mode,
+                    options = DownloadOptions.fromSettings(),
+                )
+            }
             busy = false
-            url = ""
+            if (!openedPicker) url = ""
+        }
+    }
+
+    fun checkTracked(trackedPlaylist: TrackedPlaylist) {
+        if (checkingTrackedId != null) return
+        checkingTrackedId = trackedPlaylist.id
+        scope.launch {
+            try {
+                val result = YtDlpEngine.probe(context, trackedPlaylist.url, forcePlaylist = true)
+                // The user may have removed (or re-added) this tracked playlist while the
+                // probe ran; never resurrect state or show a picker for a removed item.
+                val stillTracked = TrackedPlaylists.find(trackedPlaylist.url, trackedPlaylist.mode)
+                    ?.id == trackedPlaylist.id
+                if (!stillTracked) {
+                    Toast.makeText(context, "Playlist is no longer tracked", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                val info = result.getOrNull()
+                if (info == null || !info.isPlaylist || info.playlistEntries.isEmpty()) {
+                    val message = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                        ?: "No items found in this playlist"
+                    withContext(Dispatchers.IO) {
+                        TrackedPlaylists.updateChecked(context, trackedPlaylist.id, error = message)
+                    }
+                    Toast.makeText(context, "Couldn't check playlist", Toast.LENGTH_SHORT).show()
+                } else {
+                    val currentUrls = info.playlistEntries.map { it.url }
+                    val known = TrackedPlaylists.find(trackedPlaylist.url, trackedPlaylist.mode)?.knownUrls
+                        ?: trackedPlaylist.knownUrls
+                    val fresh = info.playlistEntries.filter { it.url !in known }
+                    if (fresh.isEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            TrackedPlaylists.updateChecked(
+                                context, trackedPlaylist.id,
+                                error = null,
+                                currentEntryUrls = currentUrls,
+                                updateKnown = true,
+                                title = info.title,
+                                thumbnail = info.thumbnail,
+                                itemCount = info.playlistEntries.size,
+                            )
+                        }
+                        Toast.makeText(context, "No new items in ${info.title}", Toast.LENGTH_SHORT).show()
+                    } else {
+                        withContext(Dispatchers.IO) {
+                            TrackedPlaylists.updateChecked(
+                                context, trackedPlaylist.id,
+                                error = null,
+                                title = info.title,
+                                thumbnail = info.thumbnail,
+                                itemCount = info.playlistEntries.size,
+                            )
+                        }
+                        // Only one ModalBottomSheet at a time; do not close a paste-link
+                        // picker the user opened while this check was running. Known URLs
+                        // are untouched, so the fresh items are offered again on next check.
+                        if (pendingPicker != null) {
+                            Toast.makeText(
+                                context,
+                                "Found ${fresh.size} new item(s) — check again after closing this picker",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        } else {
+                            newItems = TrackedNewItems(trackedPlaylist, info, fresh)
+                        }
+                    }
+                }
+            } finally {
+                if (checkingTrackedId == trackedPlaylist.id) checkingTrackedId = null
+            }
         }
     }
 
@@ -335,21 +444,54 @@ private fun HomeScreen() {
 
             Spacer(Modifier.height(16.dp))
 
-            if (jobs.isEmpty()) {
-                EmptyState()
-            } else {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Downloads", style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = { Downloads.clearFinished() }) { Text("Clear finished") }
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 16.dp),
+            ) {
+                if (tracked.isNotEmpty()) {
+                    item(key = "tracked_header") {
+                        Text("Tracked playlists", style = MaterialTheme.typography.titleMedium)
+                    }
+                    items(tracked, key = { "tracked:${it.id}" }) { item ->
+                        TrackedPlaylistCard(
+                            tracked = item,
+                            checking = checkingTrackedId == item.id,
+                            checkBusy = checkingTrackedId != null,
+                            onCheck = { checkTracked(item) },
+                            onRemove = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        TrackedPlaylists.remove(context, item.id)
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    item(key = "tracked_gap") { Spacer(Modifier.height(4.dp)) }
                 }
-                val rows = remember(jobs, expandedPlaylists) {
-                    buildHomeRows(jobs, expandedPlaylists)
-                }
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (jobs.isEmpty()) {
+                    item(key = "empty") { EmptyState() }
+                } else {
+                    item(key = "downloads_header") {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "Downloads",
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (jobs.any { it.isActive }) {
+                                TextButton(onClick = {
+                                    if (paused) Downloads.resumeAll(context) else Downloads.pauseAll(context)
+                                }) { Text(if (paused) "Resume all" else "Pause all") }
+                            }
+                            TextButton(onClick = { Downloads.clearFinished() }) { Text("Clear finished") }
+                        }
+                    }
                     items(rows, key = { it.key }) { row ->
                         when (row) {
                             is HomeRow.Single -> JobCard(row.job)
@@ -374,6 +516,106 @@ private fun HomeScreen() {
 
     if (showSettings) {
         SettingsSheet(onDismiss = { showSettings = false })
+    }
+
+    pendingPicker?.let { request ->
+        PlaylistPickerSheet(
+            playlist = request.playlist,
+            mode = request.mode,
+            options = request.options,
+            onDismiss = { pendingPicker = null },
+            onConfirm = { selected ->
+                pendingPicker = null
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        Downloads.enqueuePlaylist(
+                            context = context,
+                            baseSpec = request.options.spec(request.url, request.mode),
+                            playlistTitle = request.playlist.title,
+                            thumbnail = request.playlist.thumbnail,
+                            entries = selected,
+                            playlistUrl = request.url,
+                            // The picker already excluded saved/queued items by default; an
+                            // explicitly ticked saved item is intentionally downloaded again.
+                            skipAlreadyDownloaded = false,
+                            trackedEntryUrls = request.playlist.playlistEntries.map { it.url },
+                            playlistTotal = request.playlist.playlistEntries.size,
+                        )
+                    }
+                    val message = when {
+                        result.added > 0 && result.skipped > 0 ->
+                            "Downloading playlist (${result.added} new, ${result.skipped} already queued)..."
+                        result.added > 0 -> "Downloading playlist (${result.added} items)..."
+                        else -> "Those playlist items are already in the queue"
+                    }
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                    url = ""
+                }
+            },
+        )
+    }
+
+    newItems?.let { pending ->
+        val preview = remember(pending) {
+            pending.current.copy(
+                title = pending.current.title.ifBlank { pending.tracked.title },
+                playlistEntries = pending.fresh,
+            )
+        }
+        val options = remember(pending) {
+            DownloadOptions(
+                videoProfile = pending.tracked.videoProfile,
+                maxHeight = pending.tracked.maxHeight,
+                audioFormat = pending.tracked.audioFormat,
+                embedSubtitles = pending.tracked.embedSubtitles,
+            )
+        }
+        PlaylistPickerSheet(
+            playlist = preview,
+            mode = pending.tracked.mode,
+            options = options,
+            onDismiss = { newItems = null },
+            onConfirm = { selected ->
+                newItems = null
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        Downloads.enqueuePlaylist(
+                            context = context,
+                            baseSpec = options.spec(pending.tracked.url, pending.tracked.mode),
+                            playlistTitle = pending.current.title.ifBlank { pending.tracked.title },
+                            thumbnail = pending.current.thumbnail,
+                            entries = selected,
+                            playlistUrl = pending.tracked.url,
+                            skipAlreadyDownloaded = false,
+                            // Known URLs are updated explicitly below with only the items the
+                            // user chose, so unselected new items are still offered next check.
+                            track = false,
+                            playlistTotal = pending.current.playlistEntries.size,
+                        )
+                    }
+                    withContext(Dispatchers.IO) {
+                        val latest = TrackedPlaylists.find(pending.tracked.url, pending.tracked.mode)
+                        val baseKnown = latest?.knownUrls ?: pending.tracked.knownUrls
+                        TrackedPlaylists.updateChecked(
+                            context, pending.tracked.id,
+                            error = null,
+                            currentEntryUrls = baseKnown + selected.map { it.url },
+                            updateKnown = true,
+                            title = pending.current.title,
+                            thumbnail = pending.current.thumbnail,
+                            itemCount = pending.current.playlistEntries.size,
+                        )
+                    }
+                    val message = when {
+                        result.added > 0 && result.skipped > 0 ->
+                            "Downloading ${result.added} new items (${result.skipped} already queued)..."
+                        result.added > 0 -> "Downloading ${result.added} new items..."
+                        else -> "Those items are already in the queue"
+                    }
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                }
+            },
+        )
     }
 }
 
@@ -577,6 +819,16 @@ private fun PlaylistCard(
                 } else {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
+                Row {
+                    TextButton(onClick = { Downloads.move(jobs.first().id, up = true) }) {
+                        Icon(Icons.Filled.KeyboardArrowUp, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("Move up")
+                    }
+                    TextButton(onClick = { Downloads.move(jobs.first().id, up = false) }) {
+                        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("Move down")
+                    }
+                }
             }
 
             if (completed > 0 && savedUris.isNotEmpty()) {
@@ -587,6 +839,101 @@ private fun PlaylistCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TrackedPlaylistCard(
+    tracked: TrackedPlaylist,
+    checking: Boolean,
+    checkBusy: Boolean,
+    onCheck: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                tracked.thumbnail?.let { thumb ->
+                    AsyncImage(
+                        model = thumb,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(width = 64.dp, height = 44.dp)
+                            .clip(RoundedCornerShape(8.dp)),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                }
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.PlaylistPlay,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "Tracked · ${tracked.mode.label()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        tracked.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "${tracked.itemCount} items · checked ${formatRelativeTime(tracked.lastCheckedAt)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    tracked.lastError?.let { error ->
+                        Text(
+                            error,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                IconButton(onClick = onRemove) {
+                    Icon(Icons.Outlined.Delete, contentDescription = "Stop tracking playlist")
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = onCheck, enabled = !checkBusy) {
+                if (checking) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Checking...")
+                } else {
+                    Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Check for new items")
+                }
+            }
+        }
+    }
+}
+
+private fun formatRelativeTime(timestamp: Long, now: Long = System.currentTimeMillis()): String {
+    if (timestamp <= 0L) return "never"
+    val diff = (now - timestamp).coerceAtLeast(0L)
+    return when {
+        diff < 60_000L -> "just now"
+        diff < 3_600_000L -> "${diff / 60_000L}m ago"
+        diff < 86_400_000L -> "${diff / 3_600_000L}h ago"
+        else -> "${diff / 86_400_000L}d ago"
     }
 }
 
@@ -700,6 +1047,21 @@ private fun JobCard(job: DownloadJob) {
                 }
             }
 
+            // Reorder controls apply to whole queue rows. A playlist entry inside an
+            // expanded playlist moves with its playlist from the playlist card instead.
+            if (job.isActive && job.playlistId == null) {
+                Row {
+                    TextButton(onClick = { Downloads.move(job.id, up = true) }) {
+                        Icon(Icons.Filled.KeyboardArrowUp, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("Move up")
+                    }
+                    TextButton(onClick = { Downloads.move(job.id, up = false) }) {
+                        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("Move down")
+                    }
+                }
+            }
+
             if (job.status == JobStatus.COMPLETED && job.outputUris.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
                 Row {
@@ -746,12 +1108,84 @@ private fun SettingsSheet(onDismiss: () -> Unit) {
     val channel by Settings.engineChannel.collectAsState()
     val updating by EngineUpdater.updating.collectAsState()
     val engineStatus by EngineUpdater.status.collectAsState()
+    val wifiOnly by Settings.wifiOnly.collectAsState()
+    val outputTreeUri by Settings.outputTreeUri.collectAsState()
+    val outputFolderLabel by Settings.outputFolderLabel.collectAsState()
+    var cookiesLabel by remember { mutableStateOf(Cookies.label(context)) }
+    var cookiesError by remember { mutableStateOf<String?>(null) }
 
     // Both reads do I/O (the JS-runtime check executes a process); never in composition.
     val engineInfo by produceState("Checking engine...") {
         value = withContext(Dispatchers.IO) {
             "yt-dlp ${YtDlpEngine.engineVersion(context) ?: "not ready"}\n" +
                 "JavaScript runtime: ${JsRuntime.describe(context)}"
+        }
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            if (MediaStoreWriter.takeTreePermission(context, uri)) {
+                val label = MediaStoreWriter.describeTree(context, uri)
+                val old = Settings.outputTreeUri.value
+                if (old != null && old != uri.toString()) {
+                    MediaStoreWriter.releaseTreePermission(context, old)
+                }
+                Settings.setOutputFolder(uri.toString(), label)
+                Diagnostics.event("Settings", "custom save folder set: $label")
+                Toast.makeText(context, "Saving to $label", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Couldn't keep access to that folder", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val cookiePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                // Up to 5 MB of SAF read + validation + temp file + fsync: never on main.
+                val imported = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val input = context.contentResolver.openInputStream(uri)
+                            ?: error("Couldn't open the selected file")
+                        input.use { stream -> Cookies.import(context, stream).getOrThrow() }
+                    }
+                }
+                imported.onSuccess { count ->
+                    cookiesLabel = Cookies.label(context)
+                    cookiesError = null
+                    Diagnostics.event("Settings", "cookies imported ($count cookies)")
+                    Toast.makeText(context, "Imported $count cookies", Toast.LENGTH_SHORT).show()
+                }.onFailure { e ->
+                    cookiesLabel = Cookies.label(context)
+                    cookiesError = e.message ?: "Couldn't import that cookies file"
+                    Toast.makeText(context, cookiesError, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    val diagnosticsSaver = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val saved = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val engine = "yt-dlp ${YtDlpEngine.engineVersion(context) ?: "not ready"}\n" +
+                            "JavaScript runtime: ${JsRuntime.describe(context)}"
+                        val report = Diagnostics.buildReport(context, Downloads.jobs.value, extra = "Engine:\n$engine")
+                        context.contentResolver.openOutputStream(uri, "w")?.use {
+                            it.write(report.toByteArray(Charsets.UTF_8))
+                        } ?: error("Couldn't open the selected file")
+                    }
+                }
+                Toast.makeText(
+                    context,
+                    if (saved.isSuccess) "Diagnostics saved"
+                    else "Couldn't save diagnostics: ${saved.exceptionOrNull()?.message}",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
         }
     }
 
@@ -840,6 +1274,82 @@ private fun SettingsSheet(onDismiss: () -> Unit) {
                 Settings.setAutoUpdateEngine(it)
             }
 
+            Spacer(Modifier.height(20.dp))
+            Text("Network & data", style = MaterialTheme.typography.titleSmall)
+            SettingToggle("Download only on Wi-Fi (unmetered)", wifiOnly) { enabled ->
+                Settings.setWifiOnly(enabled)
+                if (enabled) Downloads.enforceNetworkPolicy()
+                Diagnostics.event("Settings", "wifi-only=$enabled")
+            }
+            Text(
+                "Metered mobile data is never used. Running transfers pause and resume automatically when unmetered Wi-Fi returns.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Spacer(Modifier.height(20.dp))
+            Text("Save location", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                outputFolderLabel?.let { "Custom folder: $it" }
+                    ?: "Default: MediaGrab in Movies, Music and Pictures",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = { folderPicker.launch(null) }) {
+                    Text(if (outputTreeUri == null) "Choose folder..." else "Change folder...")
+                }
+                if (outputTreeUri != null) {
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(onClick = {
+                        val old = Settings.outputTreeUri.value
+                        Settings.setOutputFolder(null, null)
+                        if (old != null) MediaStoreWriter.releaseTreePermission(context, old)
+                        Diagnostics.event("Settings", "custom save folder cleared")
+                    }) { Text("Reset to default") }
+                }
+            }
+            Text(
+                "Playlist entries are saved in a subfolder named after the playlist.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Spacer(Modifier.height(20.dp))
+            Text("Account cookies (optional)", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                cookiesLabel,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            cookiesError?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = { cookiePicker.launch(arrayOf("*/*")) }) {
+                    Text(if (cookiesLabel.startsWith("No cookies")) "Import cookies.txt" else "Replace cookies.txt")
+                }
+                if (!cookiesLabel.startsWith("No cookies")) {
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(onClick = {
+                        Cookies.clear(context)
+                        cookiesLabel = Cookies.label(context)
+                        cookiesError = null
+                        Diagnostics.event("Settings", "cookies removed")
+                        Toast.makeText(context, "Cookies removed", Toast.LENGTH_SHORT).show()
+                    }) { Text("Remove cookies") }
+                }
+            }
+            Text(
+                "Optional Netscape-format cookies.txt exported from a browser where you are signed in. Lets yt-dlp reach age-restricted or private posts you can already view. Stored privately inside the app, excluded from backups, and never logged.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
             Spacer(Modifier.height(12.dp))
             Text("Engine updates", style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(6.dp))
@@ -896,6 +1406,19 @@ private fun SettingsSheet(onDismiss: () -> Unit) {
 
             Spacer(Modifier.height(20.dp))
             AppUpdatesSection()
+
+            Spacer(Modifier.height(20.dp))
+            Text("Diagnostics", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Export app and engine versions, settings, queue status, recent errors and crash logs. Links are redacted; cookies and the update token are never included.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = {
+                diagnosticsSaver.launch("mediagrab-diagnostics-${System.currentTimeMillis()}.txt")
+            }) { Text("Export diagnostics...") }
 
             Spacer(Modifier.height(16.dp))
             TextButton(onClick = { close() }) { Text("Done") }
@@ -988,7 +1511,12 @@ private fun SettingToggle(label: String, checked: Boolean, onChange: (Boolean) -
  * what resolution to expect and cannot tell a 360p downgrade from a 360p-only video, so a
  * low-resolution link would fail five strict rungs before the permissive one succeeded.
  */
-private suspend fun probeAndEnqueue(context: Context, url: String, mode: MediaMode) {
+private suspend fun probeAndEnqueue(
+    context: Context,
+    url: String,
+    mode: MediaMode,
+    onPlaylist: (MediaInfo) -> Unit = {},
+) {
     val probe = YtDlpEngine.probe(context, url)
     val info = probe.getOrNull()
     val error = probe.exceptionOrNull()?.message
@@ -1011,31 +1539,9 @@ private suspend fun probeAndEnqueue(context: Context, url: String, mode: MediaMo
         return
     }
 
-    // A pasted playlist link expands to its full entry list and downloads in the chosen mode.
+    // A pasted playlist link opens the item picker (saved/queued entries pre-skipped).
     if (info != null && info.isPlaylist && !info.isPhotoOnly && info.playlistEntries.isNotEmpty()) {
-        val base = DownloadSpec(
-            url = url,
-            mode = mode,
-            videoProfile = Settings.videoProfile.value,
-            maxHeight = Settings.maxHeightOrNull(),
-            audioFormat = Settings.audioFormat.value,
-            embedSubtitles = Settings.embedSubtitles.value,
-        )
-        val total = info.playlistEntries.size
-        val added = Downloads.enqueuePlaylist(
-            context = context,
-            baseSpec = base,
-            playlistTitle = info.title,
-            thumbnail = info.thumbnail,
-            entries = info.playlistEntries,
-        )
-        val skipped = total - added
-        val message = when {
-            added > 0 && skipped > 0 -> "Downloading playlist ($added new, $skipped already queued)..."
-            added > 0 -> "Downloading playlist ($added items)..."
-            else -> "Those playlist items are already in the queue"
-        }
-        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        onPlaylist(info)
         return
     }
 

@@ -39,6 +39,7 @@ android {
         targetSdk = 36
         versionCode = appVersionCode
         versionName = appVersionName
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "UPDATE_OWNER", "\"$updateOwner\"")
         buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
@@ -180,4 +181,10 @@ dependencies {
     // --- Unit tests (pure Kotlin parsing/classification logic) ---
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+
+    // --- Instrumentation tests (on-device Android APIs: SAF/MediaStore-adjacent storage,
+    //     SharedPreferences, diagnostics files). Run with `connectedDebugAndroidTest`, which
+    //     targets the separate `.debug` applicationId and never touches the release app.
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
 }

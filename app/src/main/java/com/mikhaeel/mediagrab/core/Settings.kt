@@ -43,6 +43,10 @@ object Settings {
     private const val KEY_PROMPTED_UPDATE_CODE = "prompted_update_code"
     private const val KEY_PERMISSION_PROMPTED_CODE = "permission_prompted_code"
     private const val KEY_NOTIFIED_UPDATE_CODE = "notified_update_code"
+    private const val KEY_WIFI_ONLY = "wifi_only"
+    private const val KEY_QUEUE_PAUSED = "queue_paused"
+    private const val KEY_OUTPUT_TREE_URI = "output_tree_uri"
+    private const val KEY_OUTPUT_FOLDER_LABEL = "output_folder_label"
 
     private lateinit var prefs: SharedPreferences
 
@@ -68,6 +72,20 @@ object Settings {
     private val _autoUpdateApp = MutableStateFlow(true)
     val autoUpdateApp: StateFlow<Boolean> = _autoUpdateApp.asStateFlow()
 
+    /** When true, transfers wait for an unmetered (normally Wi-Fi) network. */
+    private val _wifiOnly = MutableStateFlow(false)
+    val wifiOnly: StateFlow<Boolean> = _wifiOnly.asStateFlow()
+
+    /** True while the user paused the whole queue; persisted across process death. */
+    private val _queuePaused = MutableStateFlow(false)
+    val queuePaused: StateFlow<Boolean> = _queuePaused.asStateFlow()
+
+    /** Persisted SAF tree chosen in Settings, or null for the default MediaStore library. */
+    private val _outputTreeUri = MutableStateFlow<String?>(null)
+    val outputTreeUri: StateFlow<String?> = _outputTreeUri.asStateFlow()
+
+    private val _outputFolderLabel = MutableStateFlow<String?>(null)
+    val outputFolderLabel: StateFlow<String?> = _outputFolderLabel.asStateFlow()
 
     /** True once [init] has run; WorkManager workers can outlive the Application startup order. */
     fun isInitialized(): Boolean = ::prefs.isInitialized
@@ -90,6 +108,10 @@ object Settings {
             EngineChannel.valueOf(prefs.getString(KEY_CHANNEL, null) ?: EngineChannel.NIGHTLY.name)
         }.getOrDefault(EngineChannel.NIGHTLY)
         _autoUpdateApp.value = prefs.getBoolean(KEY_AUTO_UPDATE_APP, true)
+        _wifiOnly.value = prefs.getBoolean(KEY_WIFI_ONLY, false)
+        _queuePaused.value = prefs.getBoolean(KEY_QUEUE_PAUSED, false)
+        _outputTreeUri.value = prefs.getString(KEY_OUTPUT_TREE_URI, null)?.takeIf { it.isNotBlank() }
+        _outputFolderLabel.value = prefs.getString(KEY_OUTPUT_FOLDER_LABEL, null)?.takeIf { it.isNotBlank() }
     }
 
     /**
@@ -144,6 +166,30 @@ object Settings {
     fun setAutoUpdateApp(value: Boolean) {
         _autoUpdateApp.value = value
         prefs.edit { putBoolean(KEY_AUTO_UPDATE_APP, value) }
+    }
+
+    fun setWifiOnly(value: Boolean) {
+        _wifiOnly.value = value
+        prefs.edit { putBoolean(KEY_WIFI_ONLY, value) }
+    }
+
+    fun setQueuePaused(value: Boolean) {
+        _queuePaused.value = value
+        prefs.edit { putBoolean(KEY_QUEUE_PAUSED, value) }
+    }
+
+    fun setOutputFolder(uri: String?, label: String?) {
+        _outputTreeUri.value = uri
+        _outputFolderLabel.value = label
+        prefs.edit {
+            if (uri == null) {
+                remove(KEY_OUTPUT_TREE_URI)
+                remove(KEY_OUTPUT_FOLDER_LABEL)
+            } else {
+                putString(KEY_OUTPUT_TREE_URI, uri)
+                putString(KEY_OUTPUT_FOLDER_LABEL, label)
+            }
+        }
     }
 
     /** When the app last asked GitHub for a new release; throttles the check on cold start. */

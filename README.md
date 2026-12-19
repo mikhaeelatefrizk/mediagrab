@@ -1,8 +1,11 @@
 # MediaGrab
 
-A self-contained Android media downloader for the Galaxy S25. Share any link — or a whole
-playlist — to it, pick **Video** or **Audio**, and it saves the highest-quality version
-straight into your Gallery or Music. No websites, no accounts, no ads, no size limits.
+A self-contained Android media downloader for the Galaxy S25. Share any link - or a whole
+playlist - to it, pick **Video** or **Audio** (and, per download, the quality and audio
+format), and it saves the highest-quality version straight into your Gallery or Music. No
+websites, no ads, no size limits. Optional extras: a playlist item picker, tracked playlists,
+Wi-Fi-only downloads, pause/resume and reorder, a custom save folder, and optional
+`cookies.txt` import for posts you can already view while signed in.
 
 Everything runs on the phone: it bundles Python 3.12, yt-dlp, ffmpeg and a QuickJS engine,
 so it works anywhere without a PC.
@@ -75,10 +78,19 @@ pairing code*):
 C:\Android\Sdk\platform-tools\adb.exe pair 192.168.1.x:PORT
 ```
 
-Pure parsing/classification logic has JVM unit tests:
+Pure parsing/classification logic has JVM unit tests (53 tests):
 
 ```bash
 .\gradlew.bat testReleaseUnitTest
+```
+
+On-device instrumentation tests cover the real Android file/prefs APIs (cookies jar import
+and permissions, downloaded history, tracked playlists, diagnostics events/report, settings
+and pause/resume persistence). They install the separate `.debug` application id so the
+release app on the phone is never replaced, and Gradle removes both test APKs afterwards:
+
+```bash
+.\gradlew.bat connectedDebugAndroidTest
 ```
 
 Local builds carry no `UPDATE_TOKEN` unless you set the `UPDATE_TOKEN` environment variable
@@ -92,15 +104,23 @@ feed is GitHub Releases.
 
 | Piece | What it does |
 | --- | --- |
-| `engine/YtDlpEngine.kt` | Drives yt-dlp: the **retry ladder**, image extraction, error text. |
+| `engine/YtDlpEngine.kt` | Drives yt-dlp: the **retry ladder**, image extraction, error text, optional `--cookies`. |
 | `engine/Quality.kt` | Format selection - the "highest quality" policy and the quality floor. |
-| `engine/MediaInfo.kt` | Parses the metadata probe; decides whether a link is video or pictures. |
+| `engine/MediaInfo.kt` | Parses the metadata probe; decides whether a link is video or pictures; entry positions and reported sizes. |
+| `engine/SizeEstimator.kt` | Size estimates from extractor-reported sizes or a duration x bitrate model. |
 | `core/Failures.kt` | Classifies every failure: offline / transient / extraction / geo / permanent. |
-| `download/Downloads.kt` | The queue: playlist batches, retries with backoff, parks offline, self-heals the engine, resumes. |
-| `download/DownloadService.kt` | Foreground service + wake lock so a download survives everything being closed. |
+| `core/Naming.kt` | Sanitizes playlist titles into safe folder names (reserved names, separators, length). |
+| `core/DownloadHistory.kt` | Remembers completed `(url, mode)` pairs so playlists can skip items already saved. |
+| `core/TrackedPlaylists.kt` | Followed playlists and their known-entry baseline for "Check for new items". |
+| `core/Cookies.kt` | Validated, atomic, owner-only import of a Netscape `cookies.txt` into no-backup storage. |
+| `core/Diagnostics.kt` | Crash handler, rotating event log, and the bounded exportable diagnostics report. |
+| `download/Downloads.kt` | The queue: playlist batches, item picker/history, pause/resume, reorder, Wi-Fi-only parking, retries with backoff, offline parking, self-heal. |
+| `download/DownloadService.kt` | Foreground service + wake lock while transfers need protection; stops while manually paused. |
 | `core/JobStore.kt` | Persists the queue atomically so a process kill resumes rather than forgets. |
-| `core/Connectivity.kt` | Knows when the phone is actually online. |
-| `core/MediaStoreWriter.kt` | Publishes finished files so they appear in Gallery/Music at once. |
+| `core/Connectivity.kt` | Knows when the phone is online and whether the network is unmetered. |
+| `core/MediaStoreWriter.kt` | Publishes finished files to MediaStore or a custom SAF folder, with playlist subfolders and album metadata. |
+| `core/Settings.kt` | Persisted quality, Wi-Fi-only, queue-paused, custom save folder and engine preferences. |
+| `ui/PlaylistPicker.kt` | Reusable item picker: per-item ticks, Select all/Clear, From/To range, Saved/Queued badges, skip toggle, live size estimate. |
 | `photo/PhotoExtractor.kt` | Fallback image extractor for X, Reddit and OpenGraph sites. |
 | `update/AppUpdater.kt` | Self-update: polls GitHub Releases, downloads, checks SHA-256 and signature. |
 | `update/UpdateWorker.kt` | WorkManager job: check every 15 min while online; never during a download. |
@@ -160,8 +180,28 @@ Gallery/Music.
 ### Playlists
 
 Paste a playlist link into the home screen, or share one, and choose **Video** or **Audio**.
-The same Settings (quality cap, video profile, audio format, subtitles) apply to every entry.
+The same Settings (quality cap, video profile, audio format, subtitles) apply to every entry,
+unless you override them for that share.
 
+- **Item picker.** Before a playlist is queued, a picker lists every entry with per-item
+  checkboxes, **Select all / Clear**, and a numeric **From / To** range for long lists. Entries
+  already downloaded or already queued carry **Saved** / **Queued** badges. **Skip already
+  downloaded/queued** is ON by default (saved and queued items start unchecked and locked;
+  queued items stay locked always because the queue de-duplicates them). Turn it off to
+  download saved items again. Original playlist positions are kept for filename prefixes even
+  when only a subset is selected, and the picker shows a live size estimate for the selection.
+- **Organized folders.** Playlist entries are saved into a sanitized subfolder named after
+  the playlist (`Movies/MediaGrab/<Playlist>` or `Music/MediaGrab/<Playlist>`), with album
+  metadata set so music players group the playlist. In a custom SAF save folder the same
+  playlist subfolder is created. Folder-name hygiene handles separators, control characters,
+  reserved Windows names, trailing dots and length limits.
+- **Tracked playlists.** Enqueuing a playlist automatically tracks it (URL + mode + its
+  quality/format options + the baseline of entry URLs). A **Tracked playlists** section on the
+  home screen shows each one with **Check for new items** and **Remove**. Checking probes the
+  playlist with `forcePlaylist=true` and compares entries against the known baseline: no new
+  items prints "No new items in ..." and refreshes the count/time; new items open the same
+  picker showing only the new entries. Confirmed items are added to the known baseline;
+  unselected new items stay available for the next check.
 - The probe uses `--flat-playlist`, so listing a 182-video playlist takes seconds and a few
   hundred KB instead of the four minutes / 54 MB a full metadata expansion used to cost.
 - A `watch?v=...&list=...` link shared on its own keeps the single-video choice, and also
@@ -172,10 +212,55 @@ The same Settings (quality cap, video profile, audio format, subtitles) apply to
   deleted video fails alone while the rest of the playlist still downloads, and a process
   kill resumes at the first unfinished entry with its `.part` intact.
 - The home screen shows one playlist card with aggregate progress, success/failure counts,
-  Cancel, Retry failed, Remove, Open and Share all; expand it to see and control individual
-  entries. Notifications are one summary when the playlist finishes, not one per entry.
+  Cancel, Retry failed, Remove, Open and Share all, plus **Move up / Move down** to reorder
+  playlists and single jobs; expand it to see and control individual entries. Notifications
+  are one summary when the playlist finishes, not one per entry.
 - Playlist links are persisted in `queue.json`; active jobs are never dropped by the history
   cap. Each entry's `.part` lives in its own work directory so entries cannot collide.
+
+### Data controls, queue controls and output
+
+- **Wi-Fi-only** (Settings → Network & data, off by default): while ON, transfers only run on
+  an unmetered network. A running transfer on metered data parks as **Waiting for Wi-Fi** and
+  resumes by itself when unmetered Wi-Fi returns or the toggle is turned off. Turning the
+  toggle on while metered immediately interrupts and parks active transfers. This is
+  independent of the existing offline parking.
+- **Size estimates**: the share sheet buttons and playlist picker show `~` estimates. Single
+  items use extractor-reported format sizes (video + best audio, or combined stream, or root
+  size) when available, otherwise duration × typical bitrate for the chosen resolution/format.
+  Playlist estimates sum entry durations × bitrate because flat playlist probes carry no
+  per-entry formats. Every estimate is explicitly approximate.
+- **Per-share quality and audio format**: the share sheet has Video quality chips
+  (**Best / 4K / 1080p / 720p**, plus an **H.264** compatibility toggle) and **Audio format**
+  chips (**M4A / MP3 320 / Original**). They apply only to that share and never change global
+  Settings; the picker and queued jobs inherit the per-share choices.
+- **Pause all / Resume all** on the home Downloads header: pauses every unfinished transfer
+  (a file already being copied into the library finishes saving), persists the paused state
+  across process death, and stops the foreground service while manually paused. Resume all
+  restarts the active jobs in queue order.
+- **Reorder**: **Move up / Move down** on single-job cards and playlist cards reorders whole
+  queue rows; waiting workers are restarted so the new order determines which transfers take
+  the next free slots (already-running transfers are left alone).
+- **Custom save folder**: Settings → Save location → **Choose folder...** opens Android's
+  folder picker, keeps persistable read/write access, and writes finished files (with
+  playlist subfolders) into the chosen SAF tree instead of MediaStore. **Reset to default**
+  forgets the folder and releases the persisted permission. If access disappears, the job
+  reports a clear error asking you to pick the folder again.
+- **Optional cookies**: Settings → Account cookies → **Import cookies.txt** loads a
+  Netscape-format `cookies.txt` exported from a browser where you are signed in. It is
+  validated strictly (max 5 MB, 7 tab-separated fields per cookie line, `#HttpOnly_` and
+  comments supported), written atomically to app-private `noBackupFilesDir/cookies.txt` with
+  owner-only permissions, excluded from backups, never logged and never included in
+  diagnostics. yt-dlp gets `--cookies` only while the file exists; **Remove cookies** deletes
+  it.
+- **Diagnostics** (Settings → Diagnostics → **Export diagnostics...**): saves a bounded
+  plain-text report with app/Android/device versions, current settings, queue status, failing
+  or pending job titles/logs, the last events and recent crash reports. A process-wide crash
+  handler records uncaught exceptions to `filesDir/diagnostics/crash-*.txt` (newest 5, 512 KB
+  each) before Android finishes the crash. Raw http(s) links in job logs/errors are replaced
+  with `[url]`; cookie contents and the update token are never included (the report also
+  redacts the token defensively). A rotating `events.log` records app
+  start, engine readiness/updates, queue pauses, playlist enqueues, completions and failures.
 
 ### How photos work
 
@@ -217,7 +302,12 @@ The goal is that a download is something you start once and stop thinking about.
   directories and `.part` files are kept, and unfinished jobs resume on the next launch
   from where they stopped.
 - **Losing signal is not a failure** - a job hitting a transport error while offline parks
-  as "Waiting for a connection" and resumes by itself when the network returns.
+  as "Waiting for a connection" and resumes by itself when the network returns. With
+  Wi-Fi-only on, a metered connection likewise parks as "Waiting for Wi-Fi" and resumes on
+  unmetered Wi-Fi.
+- **Manual pause is durable** - Pause all stops running transfers, releases the foreground
+  service/wake lock while paused, persists the paused flag, and Resume all continues from the
+  saved `.part` files.
 - **Transient errors retry silently** - timeouts, resets, rate limits and 5xx back off
   (30s → 2m → 8m) without surfacing anything.
 - **Self-heals when a site changes** - an extraction failure refreshes yt-dlp and retries the
@@ -275,20 +365,28 @@ at its cause and kept as a regression guard where it is pure logic (see `app/src
 
 ## Known limits
 
-- **Age-gated and private Instagram posts cannot be downloaded.** Instagram enforces this
-  server-side against a logged-in adult account, and the app deliberately has no login.
-  Every open-source downloader (yt-dlp, cobalt, gallery-dl, instaloader) confirms in writing
-  that a logged-in session is the only route. The share sheet detects the gate and says so
-  before any download is attempted.
+- **Age-gated and private Instagram posts still cannot be downloaded anonymously.**
+  Instagram enforces this server-side against a logged-in adult account. The optional
+  `cookies.txt` import lets yt-dlp use a session you already have in a browser (for sites
+  where that works); if you do not import cookies, a gate is detected and reported before a
+  download is attempted. Cookies are stored app-privately but are sensitive - anyone with
+  access to your exported `cookies.txt` can use it, so treat the file as a credential.
 - **Deleted content** is gone; nothing can fetch it.
 - **YouTube is adversarial.** The daily update, self-healing and the ladder absorb most of
   it; occasional breakage between nightly builds is inherent.
-- **Playlists download every entry.** There is no per-entry picker yet; deleted/private
-  entries fail individually and the playlist card reports how many failed (Retry failed
-  re-queues just those). Playlist entries are probed flat, so the per-entry quality floor
-  has no probed height - each entry takes the best format its first working client offers,
-  still respecting the resolution cap. A very large playlist can hit Android's six-hour
-  background cap and resume when the app is opened, like any other queue.
+- **Playlist estimates are approximate.** Flat probes carry no per-entry formats, so the
+  picker sums durations x typical bitrate for the chosen mode/cap; single-item estimates use
+  reported format sizes when the extractor provides them and fall back to the same model.
+- **Playlists are probed flat**, so the per-entry quality floor has no probed height - each
+  entry takes the best format its first working client offers, still respecting the
+  resolution cap. A very large playlist can hit Android's six-hour background cap and resume
+  when the app is opened, like any other queue. Entries that were deleted/private fail
+  individually and the playlist card reports how many failed (Retry failed re-queues just
+  those).
+- **Tracked playlist checks are manual.** Tapping **Check for new items** probes the playlist
+  on demand; there is no background polling. The baseline is the entry URLs seen when the
+  playlist was enqueued plus any new items you later confirm, so items you deliberately left
+  unticked can still appear as new later.
 - **App updates need one tap.** Android does not let a sideloaded app silently replace
   itself. MediaGrab downloads and verifies the new version by itself and then shows the
   system install confirmation; a single tap on **Install** finishes the update. The check runs
@@ -304,7 +402,9 @@ at its cause and kept as a regression guard where it is pure logic (see `app/src
 1. Open the failed item and tap **Show log** - that is yt-dlp's own output, which is almost
    always explicit about the cause. Failed jobs keep their log across restarts.
 2. `Settings → Update engine now`. Most site breakages are already fixed upstream.
-3. From the PC: `adb logcat -s YtDlpOut:D YtDlpEngine:I JsRuntime:I Downloads:I`
+3. `Settings → Diagnostics → Export diagnostics...` saves a report with versions, settings,
+   queue status, recent events and crash files (raw links redacted; no cookies, no update token).
+4. From the PC: `adb logcat -s YtDlpOut:D YtDlpEngine:I JsRuntime:I Downloads:I`
 
 ## Signing
 

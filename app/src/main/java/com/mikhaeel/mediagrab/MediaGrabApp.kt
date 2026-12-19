@@ -2,9 +2,12 @@ package com.mikhaeel.mediagrab
 
 import android.app.Application
 import android.util.Log
+import com.mikhaeel.mediagrab.core.Diagnostics
+import com.mikhaeel.mediagrab.core.DownloadHistory
 import com.mikhaeel.mediagrab.core.Notifications
 import com.mikhaeel.mediagrab.core.Connectivity
 import com.mikhaeel.mediagrab.core.Settings
+import com.mikhaeel.mediagrab.core.TrackedPlaylists
 import com.mikhaeel.mediagrab.download.Downloads
 import com.mikhaeel.mediagrab.engine.YtDlpEngine
 import com.mikhaeel.mediagrab.update.AppUpdater
@@ -22,6 +25,11 @@ class MediaGrabApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Settings.init(this)
+        Diagnostics.init(this)
+        Diagnostics.installCrashHandler(this)
+        Diagnostics.event(TAG, "app start v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        DownloadHistory.init(this)
+        TrackedPlaylists.init(this)
         Notifications.ensureChannels(this)
 
         // Must come before anything can fail on a dead network.
@@ -44,8 +52,14 @@ class MediaGrabApp : Application() {
             // means the share sheet is usually ready before the user ever opens it.
             // ensureInitialized logs the engine and JS-runtime versions itself.
             YtDlpEngine.ensureInitialized(this@MediaGrabApp)
-                .onSuccess { maybeUpdateEngine() }
-                .onFailure { Log.e(TAG, "engine init failed", it) }
+                .onSuccess {
+                    Diagnostics.event(TAG, "engine ready: ${YtDlpEngine.engineVersion(this@MediaGrabApp) ?: "unknown"}")
+                    maybeUpdateEngine()
+                }
+                .onFailure {
+                    Log.e(TAG, "engine init failed", it)
+                    Diagnostics.event(TAG, "engine init failed: ${it.message}")
+                }
         }
     }
 

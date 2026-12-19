@@ -33,6 +33,10 @@ class DownloadService : LifecycleService() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastSignature = ""
 
+    // Set by onTimeout: the dataSync quota is exhausted, so the collector must not call
+    // startForeground()/notify() again until a fresh start command arrives (which resets it).
+    @Volatile private var timedOut = false
+
     override fun onCreate() {
         super.onCreate()
         lifecycleScope.launch {
@@ -41,14 +45,16 @@ class DownloadService : LifecycleService() {
             // ticks arrive many times a second, and re-posting on each one made Android
             // shed our notifications ("Package enqueue rate ... Shedding").
             Downloads.jobs.collect { jobs ->
-                if (jobs.any { it.isActive }) {
-                    acquireWakeLock()
-                    refreshNotification(jobs)
-                } else {
-                    releaseWakeLock()
-                    if (started) {
-                        clearForeground()
-                        stopSelf()
+                if (!timedOut) {
+                    if (serviceNeeded(jobs)) {
+                        acquireWakeLock()
+                        refreshNotification(jobs)
+                    } else {
+                        releaseWakeLock()
+                        if (started) {
+                            clearForeground()
+                            stopSelf()
+                        }
                     }
                 }
                 delay(1_000)
@@ -58,19 +64,23 @@ class DownloadService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        timedOut = false
 
         // A sticky restart after a kill arrives with a null intent. If the restored queue
-        // has nothing active, the collector above has already consumed its one idle
-        // emission and will never fire again - promoting here would leave a permanent
-        // "Working..." foreground service. Bail before that can happen.
-        if (intent == null && Downloads.jobs.value.none { it.isActive }) {
+        // has nothing that needs the service (including a manually paused queue), the
+        // collector above has already consumed its one idle emission and will never fire
+        // again - promoting here would leave a permanent "Working..." foreground service.
+        val jobs = Downloads.jobs.value
+        if (!serviceNeeded(jobs)) {
+            releaseWakeLock()
+            clearForeground()
             stopSelf()
             return START_NOT_STICKY
         }
 
         // Android 14+ demands startForeground() within seconds of the service starting.
         // Calling it again on later starts is cheap and keeps the FGS contract honest.
-        promote(Downloads.jobs.value)
+        promote(jobs)
         // STICKY so the system brings us back after a low-memory kill; the persisted queue
         // is what gives the restarted service something to actually resume.
         return START_STICKY
@@ -82,13 +92,21 @@ class DownloadService : LifecycleService() {
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        if (Downloads.jobs.value.any { it.isActive }) {
+        if (serviceNeeded(Downloads.jobs.value)) {
             Log.i(TAG, "task removed but downloads are active - staying alive")
             promote(Downloads.jobs.value)
         } else {
             stopSelf()
         }
     }
+
+    /**
+     * A manually paused queue needs no foreground service or wake lock; only a job that is
+     * already copying into MediaStore (cannot be interrupted) must finish under protection.
+     */
+    private fun serviceNeeded(jobs: List<DownloadJob>): Boolean =
+        jobs.any { it.status == JobStatus.SAVING } ||
+            (!Downloads.paused.value && jobs.any { it.isActive })
 
     /**
      * Android 15 caps `dataSync` foreground services at six hours per day. Reaching it is
@@ -98,6 +116,7 @@ class DownloadService : LifecycleService() {
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "foreground service timed out (Android 15 dataSync cap)")
+        timedOut = true
         Downloads.pauseForSystemLimit()
         Notifications.notifyPaused(this)
         releaseWakeLock()
