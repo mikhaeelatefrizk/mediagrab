@@ -235,6 +235,19 @@ NOT VERIFIED end to end on device yet because no token-bearing release has been 
   assembleRelease -PappVersionCode=6 -PappVersionName=1.0.6` -> BUILD SUCCESSFUL, 55 unit
   tests / 0 failures, lint 0 errors, APK 106,625,461 bytes signed CN=MediaGrab digest
   6abdb8da...1124.
+- 2026-12-19 v1.0.6 shipped: commit `4d08e96` pushed to `main`; CI run 50509074945
+  succeeded; GitHub release `v1.0.6` published with `mediagrab-1.0.6.apk`
+  (106,625,385 bytes) and `update.json` (versionCode 6, versionName 1.0.6, sha256
+  `89e0aa77...c92cc6`). Downloaded release APK verified: sha256 and size match update.json,
+  aapt2 reports versionCode 6 / versionName 1.0.6, apksigner signer CN=MediaGrab digest
+  6abdb8da...1124; temp verify dir removed. `gh secret list` still shows only KEYSTORE_*
+  (no UPDATE_TOKEN), so this release's updater reports "not configured".
+- NOT VERIFIED on device for v1.0.6: S25 was offline from adb throughout the pass, so the
+  release build, the 15-test instrumentation suite (last on-device run passed 11 before the
+  final 4 tests were added) and all new UI/feature flows (picker, folders/album metadata,
+  tracked playlists, Wi-Fi-only, pause/resume/reorder, custom SAF folder, cookies import,
+  diagnostics export) have NOT been exercised on the phone. Code review + 55 JVM unit tests
+  + lint + local signed build + CI build only.
 
 ## Known residual risks (accepted / documented)
 - 15-min WorkManager window may cut off a very slow 90 MB download (no resume; next check
