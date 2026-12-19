@@ -78,6 +78,7 @@ object Failures {
         "no longer available",
         "video has been deleted",
         "unsupported url",
+        "this playlist has no downloadable items",
     )
 
     private val GEO_SIGNS = listOf(

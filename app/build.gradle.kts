@@ -176,4 +176,8 @@ dependencies {
     // --- Self-update ---
     // Periodic background check of the private GitHub release feed while the phone is online.
     implementation("androidx.work:work-runtime-ktx:2.10.0")
+
+    // --- Unit tests (pure Kotlin parsing/classification logic) ---
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

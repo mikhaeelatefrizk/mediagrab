@@ -31,7 +31,19 @@ data class DownloadJob(
     val resumeAt: Long = 0L,
     /** Last ~400 engine output lines, kept so a failure can be diagnosed without a rebuild. */
     val log: List<String> = emptyList(),
+    /** Shared id for all entries of one playlist; null for an ordinary single-link job. */
+    val playlistId: String? = null,
+    /** Title of the playlist this job belongs to, for the grouped card and notification. */
+    val playlistTitle: String? = null,
+    /** 1-based position of this entry in its playlist; 0 for single jobs. */
+    val playlistIndex: Int = 0,
+    /** Total number of entries in the playlist; 0 for single jobs. */
+    val playlistCount: Int = 0,
+    /** Title is the "Item N" placeholder for a flat playlist entry with no title. */
+    val titleIsPlaceholder: Boolean = false,
 ) {
+    val isPlaylistEntry: Boolean get() = playlistId != null
+
     val isTerminal: Boolean
         get() = status == JobStatus.COMPLETED || status == JobStatus.FAILED || status == JobStatus.CANCELLED
 

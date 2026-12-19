@@ -13,6 +13,7 @@ import com.mikhaeel.mediagrab.core.MediaStoreWriter
 import com.mikhaeel.mediagrab.core.Notifications
 import com.mikhaeel.mediagrab.engine.DownloadSpec
 import com.mikhaeel.mediagrab.engine.MediaMode
+import com.mikhaeel.mediagrab.engine.PlaylistEntry
 import com.mikhaeel.mediagrab.engine.YtDlpEngine
 import com.mikhaeel.mediagrab.photo.PhotoExtractor
 import kotlinx.coroutines.CancellationException
@@ -31,6 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -76,6 +78,19 @@ object Downloads {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gate = Semaphore(MAX_CONCURRENT)
     private val running = ConcurrentHashMap<String, Job>()
+    /**
+     * The yt-dlp process id of the worker currently transferring each job. Unique per worker
+     * run (never just the job id), so a stale worker unwinding from a cancel can only ever
+     * kill its own process - not the one a Retry or resume started for the same job.
+     */
+    private val activeProcesses = ConcurrentHashMap<String, String>()
+    /** Playlists whose "finished" summary has already been posted, so it is posted once. */
+    private val notifiedPlaylists = ConcurrentHashMap.newKeySet<String>()
+    /** Serializes "is this playlist terminal?" with marking it notified, so it cannot be missed. */
+    private val notifyLock = Any()
+    /** Leading "001 - " prefix on saved playlist filenames. */
+    private val PLAYLIST_PREFIX = Regex("^\\d+ - ")
+    private val queueLock = Any()
     private val lastSelfHeal = AtomicLong(0L)
 
     private val _jobs = MutableStateFlow<List<DownloadJob>>(emptyList())
@@ -105,8 +120,25 @@ object Downloads {
         if (resumable.isEmpty()) return
 
         startService(app)
-        resumable.forEach { job -> running[job.id] = scope.launch { run(app, job.id) } }
+        resumable.forEach { job -> launchWorker(app, job.id) }
     }
+
+    /**
+     * Registers a worker's Job handle before the coroutine can run, so ownership checks
+     * (`running[id] === self`) never race with a worker that starts instantly on launch().
+     */
+    private fun launchWorker(app: Context, id: String) {
+        // Registration is under queueLock so a finishing old worker cannot delete the work
+        // directory between registration and the new worker's first mkdirs().
+        synchronized(queueLock) {
+            val worker = scope.launch(start = CoroutineStart.LAZY) { run(app, id) }
+            running[id] = worker
+            worker.start()
+        }
+    }
+
+    private fun workDirFor(context: Context, id: String): File =
+        File(context.getExternalFilesDir(null) ?: context.filesDir, "work/$id")
 
     /**
      * Restarts the foreground service if active jobs exist but it is not running - the
@@ -119,23 +151,33 @@ object Downloads {
         if (stalled.isEmpty()) return
         Log.i(TAG, "resuming ${stalled.size} parked download(s)")
         startService(app)
-        stalled.forEach { job -> running[job.id] = scope.launch { run(app, job.id) } }
+        stalled.forEach { job -> launchWorker(app, job.id) }
     }
 
     /**
      * Called by the service when Android's dataSync time limit fires: the transfers can no
      * longer be protected, so stop them cleanly and mark them resumable.
+     *
+     * The worker handle is removed from [running] *before* it is cancelled. That makes the
+     * worker's own CancellationException handler see it no longer owns the job and leave the
+     * WAITING status alone - previously it overwrote the pause with CANCELLED, so a job
+     * parked by Android's six-hour limit never came back.
      */
     fun pauseForSystemLimit() {
         val active = _jobs.value.filter { it.isActive }
-        active.forEach { job ->
-            running.remove(job.id)?.cancel()
-            YtDlpEngine.cancel(job.id)
+        synchronized(queueLock) {
+            active.forEach { job ->
+                running.remove(job.id)?.cancel()
+                activeProcesses.remove(job.id)?.let { YtDlpEngine.cancel(it) }
+            }
         }
         _jobs.update { list ->
             list.map {
-                if (it.isActive) it.copy(status = JobStatus.WAITING, statusLine = "Paused by Android - open the app to continue")
-                else it
+                if (it.isActive) it.copy(
+                    status = JobStatus.WAITING,
+                    statusLine = "Paused by Android - open the app to continue",
+                    resumeAt = 0L,
+                ) else it
             }
         }
         persist()
@@ -154,31 +196,159 @@ object Downloads {
         val app = context.applicationContext
         appContext = app
 
-        _jobs.value.firstOrNull { !it.isTerminal && it.spec.url == spec.url && it.spec.mode == spec.mode }
-            ?.let { return it.id }
-
         val id = UUID.randomUUID().toString()
-        _jobs.update { current ->
-            current + DownloadJob(
-                id = id,
-                spec = spec,
-                title = title.ifBlank { spec.url },
-                thumbnail = thumbnail,
-            )
+        synchronized(queueLock) {
+            _jobs.value.firstOrNull { !it.isTerminal && it.spec.url == spec.url && it.spec.mode == spec.mode }
+                ?.let { return it.id }
+
+            _jobs.update { current ->
+                current + DownloadJob(
+                    id = id,
+                    spec = spec,
+                    title = title.ifBlank { spec.url },
+                    thumbnail = thumbnail,
+                )
+            }
+            persist()
         }
-        persist()
 
         startService(app)
-        running[id] = scope.launch { run(app, id) }
+        launchWorker(app, id)
         return id
     }
 
-    fun cancel(id: String) {
-        running.remove(id)?.cancel()
-        YtDlpEngine.cancel(id)
-        mutate(id) {
-            if (it.isTerminal) it
-            else it.copy(status = JobStatus.CANCELLED, statusLine = "Cancelled")
+    /**
+     * Adds every entry of a playlist as its own job in one atomic batch.
+     *
+     * One job per entry is deliberate: each video gets its own retry ladder, offline
+     * parking, backoff, self-heal, progress and failure state, so one deleted or private
+     * video in a playlist fails alone instead of killing the whole download, and a process
+     * kill resumes at the first unfinished entry. All entries share [DownloadJob.playlistId]
+     * so the UI and notifications present them as one playlist.
+     */
+    fun enqueuePlaylist(
+        context: Context,
+        baseSpec: DownloadSpec,
+        playlistTitle: String,
+        thumbnail: String?,
+        entries: List<PlaylistEntry>,
+    ): Int {
+        if (entries.isEmpty()) return 0
+        val app = context.applicationContext
+        appContext = app
+        val playlistId = UUID.randomUUID().toString()
+        val total = entries.size
+        var added = 0
+
+        synchronized(queueLock) {
+            val current = _jobs.value
+            val activeKeys = current
+                .filter { !it.isTerminal }
+                .map { it.spec.url to it.spec.mode }
+                .toMutableSet()
+            val newJobs = mutableListOf<DownloadJob>()
+            entries.forEachIndexed { index, entry ->
+                val key = entry.url to baseSpec.mode
+                if (!activeKeys.add(key)) return@forEachIndexed
+                val spec = baseSpec.copy(
+                    url = entry.url,
+                    expectedHeight = null,
+                    playlistIndex = index + 1,
+                    playlistSize = total,
+                )
+                val fallbackTitle = entry.title.isBlank() || entry.titleIsFallback
+                newJobs += DownloadJob(
+                    id = UUID.randomUUID().toString(),
+                    spec = spec,
+                    title = entry.title.ifBlank { "Item ${index + 1}" },
+                    thumbnail = entry.thumbnail ?: thumbnail,
+                    playlistId = playlistId,
+                    playlistTitle = playlistTitle.ifBlank { "Playlist" },
+                    playlistIndex = index + 1,
+                    playlistCount = total,
+                    titleIsPlaceholder = fallbackTitle,
+                )
+            }
+            if (newJobs.isNotEmpty()) {
+                _jobs.update { it + newJobs }
+                persist()
+                added = newJobs.size
+            }
+        }
+
+        if (added > 0) {
+            startService(app)
+            _jobs.value.filter { it.playlistId == playlistId }.forEach { launchWorker(app, it.id) }
+        }
+        return added
+    }
+
+    fun cancel(id: String, notify: Boolean = true) {
+        var playlistId: String? = null
+        var wasActive = false
+        // Detach, kill and mark CANCELLED all under queueLock. A worker registering its
+        // process id in that same lock can never slip between remove() and the kill, and a
+        // worker reaching its finally block either sees the terminal state (and cleans the
+        // work dir) or is still registered when cancel runs. A job with no worker at all
+        // (parked/queued) gets its work dir deleted here, guarded so a Retry that already
+        // registered its new worker is not wiped. The pre-update job is read in the same
+        // critical section so a concurrent Retry cannot make the notify decision stale.
+        synchronized(queueLock) {
+            val before = _jobs.value.firstOrNull { it.id == id }
+            playlistId = before?.playlistId
+            wasActive = before?.isActive == true
+            val w = running.remove(id)
+            w?.cancel()
+            activeProcesses.remove(id)?.let { YtDlpEngine.cancel(it) }
+            _jobs.update { list ->
+                list.map {
+                    if (it.id == id && !it.isTerminal) it.copy(status = JobStatus.CANCELLED, statusLine = "Cancelled")
+                    else it
+                }
+            }
+            if (w == null) {
+                val current = _jobs.value.firstOrNull { it.id == id }
+                if (running[id] == null && (current == null || current.isTerminal)) {
+                    appContext?.let { ctx -> runCatching { workDirFor(ctx, id).deleteRecursively() } }
+                }
+            }
+        }
+        persist()
+        // Cancelling the last outstanding entries of a playlist must still post its summary
+        // (the saved items would otherwise never be announced). Explicit removals pass
+        // notify=false: removing a playlist should not pop a notification for it.
+        if (notify && playlistId != null && wasActive) {
+            appContext?.let { ctx -> maybeNotifyPlaylist(ctx, playlistId) }
+        }
+    }
+
+    /** Cancels everything still active in a playlist; entries already SAVING finish saving. */
+    fun cancelPlaylist(playlistId: String) {
+        _jobs.value
+            .filter { it.playlistId == playlistId && it.isActive && it.status != JobStatus.SAVING }
+            .forEach { cancel(it.id) }
+    }
+
+    /** Re-queues failed or cancelled entries of a playlist, leaving successful ones alone. */
+    fun retryFailedPlaylist(context: Context, playlistId: String) {
+        _jobs.value
+            .filter {
+                it.playlistId == playlistId &&
+                    (it.status == JobStatus.FAILED || it.status == JobStatus.CANCELLED)
+            }
+            .forEach { retry(context, it.id) }
+    }
+
+    /** Removes an entire playlist group, cancelling anything still in flight. */
+    fun removePlaylist(playlistId: String) {
+        val jobs = _jobs.value.filter { it.playlistId == playlistId }
+        if (jobs.isEmpty()) return
+        // Held across the removal so a finishing entry cannot post the summary for a
+        // playlist that is being removed. Lock order notifyLock -> queueLock (via cancel).
+        synchronized(notifyLock) {
+            jobs.forEach { cancel(it.id, notify = false) }
+            _jobs.update { list -> list.filterNot { it.playlistId == playlistId } }
+            notifiedPlaylists.remove(playlistId)
         }
         persist()
     }
@@ -190,39 +360,80 @@ object Downloads {
         val job = _jobs.value.firstOrNull { it.id == id } ?: return
         if (!job.isTerminal) return
 
-        // Register the new worker before the job is re-queued, and start it only after:
-        // a previous worker still unwinding from Cancel then sees it is no longer the owner.
-        val worker = scope.launch(start = CoroutineStart.LAZY) { run(app, id) }
-        running[id] = worker
-        _jobs.update { list ->
-            list.map {
-                if (it.id == id) it.copy(
-                    status = JobStatus.QUEUED,
-                    statusLine = "Queued",
-                    progress = 0f,
-                    attempts = 0,
-                    resumeAt = 0L,
-                    error = null,
-                    outputUris = emptyList(),
-                    outputNames = emptyList(),
-                    log = emptyList(),
-                ) else it
+        // Register the new worker, re-queue the job and release its playlist's notified mark
+        // as one transition under notifyLock. That way a sibling entry finishing at the same
+        // moment cannot post a summary from the old terminal state (it sees the re-queued
+        // active entry), and an in-flight summary for the previous run finishes first.
+        // The worker registration and the QUEUED state share queueLock as well: a concurrent
+        // cancel() therefore either wins before this (it sees a terminal job and does nothing,
+        // and the fresh worker starts normally) or runs after it (it sees the non-terminal job,
+        // cancels the lazy worker and leaves the job CANCELLED) - never QUEUED without a worker.
+        // Lock order is notifyLock -> queueLock, consistent with cancel/removePlaylist.
+        val worker = synchronized(notifyLock) {
+            val w = synchronized(queueLock) {
+                val nw = scope.launch(start = CoroutineStart.LAZY) { run(app, id) }
+                running[id] = nw
+                _jobs.update { list ->
+                    list.map {
+                        if (it.id == id) it.copy(
+                            status = JobStatus.QUEUED,
+                            statusLine = "Queued",
+                            progress = 0f,
+                            attempts = 0,
+                            resumeAt = 0L,
+                            error = null,
+                            outputUris = emptyList(),
+                            outputNames = emptyList(),
+                            log = emptyList(),
+                        ) else it
+                    }
+                }
+                nw
             }
+            job.playlistId?.let { notifiedPlaylists.remove(it) }
+            w
         }
         persist()
         startService(app)
         worker.start()
     }
 
+    /**
+     * Drops finished single jobs and finished playlists. A playlist that still has active
+     * entries keeps its completed entries too: they are the "saved" half of its total and
+     * the files offered by "Open" / "Share all", so dropping them mid-run would make the
+     * card claim "2 of 2 saved" on a 100-item playlist and lose the earlier files.
+     */
     fun clearFinished() {
-        _jobs.update { list -> list.filter { !it.isTerminal } }
+        synchronized(notifyLock) {
+            _jobs.update { list ->
+                val activePlaylists = list.filter { it.isActive }.mapNotNull { it.playlistId }.toSet()
+                list.filter { job ->
+                    !job.isTerminal || (job.playlistId != null && job.playlistId in activePlaylists)
+                }
+            }
+            notifiedPlaylists.retainAll(_jobs.value.mapNotNull { it.playlistId }.toSet())
+        }
         persist()
     }
 
     fun remove(id: String) {
-        cancel(id)
-        _jobs.update { list -> list.filterNot { it.id == id } }
+        var playlistId: String? = null
+        var wasActive = false
+        // Same lock order as removePlaylist (notifyLock -> queueLock via cancel) so a finishing
+        // sibling cannot post a summary while this entry is being removed, and removing the
+        // last active entry of a playlist can still announce the entries that were saved.
+        synchronized(notifyLock) {
+            val job = _jobs.value.firstOrNull { it.id == id }
+            playlistId = job?.playlistId
+            wasActive = job?.isActive == true
+            cancel(id, notify = false)
+            _jobs.update { list -> list.filterNot { it.id == id } }
+        }
         persist()
+        if (wasActive && playlistId != null) {
+            appContext?.let { ctx -> maybeNotifyPlaylist(ctx, playlistId) }
+        }
     }
 
     /**
@@ -248,26 +459,38 @@ object Downloads {
     // ------------------------------------------------------------------ worker
 
     private suspend fun run(context: Context, id: String) {
-        val workDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "work/$id")
+        val workDir = workDirFor(context, id)
         var selfHealedThisJob = false
         var offlineStreak = 0
         // Identity of this worker: a Retry issued while it is still unwinding from Cancel
         // re-queues the job under a new worker, and only the current owner may touch it.
-        val self = coroutineContext[Job]
-        fun ownsJob() = running[id].let { it == null || it == self }
+        // Strict identity on purpose: a detached worker (removed by cancel/pause) is not
+        // the owner, even though the map no longer contains the id.
+        val self = requireNotNull(coroutineContext[Job]) { "worker coroutine has no Job" }
+        fun ownsJob() = running[id] === self
+        // Unique per worker run: a stale worker's yt-dlp callback can then only kill its
+        // own process, never the process a Retry or resume started under the same job id.
+        val processId = "$id:${UUID.randomUUID()}"
 
         val log: (String) -> Unit = { line ->
-            appendLog(id, line)
-            Log.d("YtDlpOut", line)
+            if (ownsJob()) {
+                appendLog(id, self, line)
+                Log.d("YtDlpOut", line)
+            }
         }
 
         try {
             while (true) {
+                coroutineContext.ensureActive()
+                if (!ownsJob()) return
                 val job = _jobs.value.firstOrNull { it.id == id } ?: return
                 if (job.status == JobStatus.CANCELLED) return
 
                 // Park *before* taking a slot, never while holding one.
-                if (!Connectivity.isOnline()) waitForNetwork(id, offlineStreak)
+                if (!Connectivity.isOnline()) {
+                    waitForNetwork(id, offlineStreak, self)
+                    continue
+                }
 
                 val attemptStarted = System.currentTimeMillis()
 
@@ -275,24 +498,46 @@ object Downloads {
                 // parked jobs hold both slots and stall the entire queue - a job waiting
                 // for signal or backing off must cost nothing.
                 val outcome = gate.withPermit {
-                    mutate(id) {
-                        it.copy(
-                            status = JobStatus.RUNNING,
-                            statusLine = if (it.attempts > 0) "Retrying" else "Starting",
-                            progress = 0f,
-                            resumeAt = 0L,
-                            error = null,
-                        )
+                    // Cancellation and supersession are checked inside the permit too: a
+                    // worker detached between the loop check and here must not overwrite
+                    // the state its Cancel just set.
+                    coroutineContext.ensureActive()
+                    if (!mutateOwned(id, self) {
+                            it.copy(
+                                status = JobStatus.RUNNING,
+                                statusLine = if (it.attempts > 0) "Retrying" else "Starting",
+                                progress = 0f,
+                                resumeAt = 0L,
+                                error = null,
+                            )
+                        }) {
+                        throw CancellationException("superseded")
                     }
                     persist()
                     workDir.mkdirs()
-                    fetch(context, id, workDir, log)
+                    // Register the process id under queueLock together with an ownership
+                    // re-check: cancel()/pauseForSystemLimit() detach and kill in that same
+                    // lock, so a stale worker can never overwrite the new worker's entry.
+                    synchronized(queueLock) {
+                        coroutineContext.ensureActive()
+                        if (!ownsJob()) throw CancellationException("superseded")
+                        activeProcesses[id] = processId
+                    }
+                    try {
+                        fetch(context, id, self, processId, workDir, log)
+                    } finally {
+                        activeProcesses.remove(id, processId)
+                    }
                 }
+                // A detached worker can still return normally from the blocking yt-dlp call
+                // (e.g. with a failure Result). Never let it act on the job now owned by a
+                // newer Retry/resume worker.
+                coroutineContext.ensureActive()
+                if (!ownsJob()) return
 
                 val files = outcome.getOrNull()
                 if (!files.isNullOrEmpty()) {
-                    coroutineContext.ensureActive()
-                    publish(context, id, files)
+                    publish(context, id, files, self)
                     return
                 }
 
@@ -305,10 +550,10 @@ object Downloads {
                     // Offline is not a failure. Park and pick up where we left off.
                     FailureKind.OFFLINE -> {
                         if (Connectivity.isOnline() && offlineStreak >= OFFLINE_STREAK_LIMIT) {
-                            fail(context, id, FailureKind.TRANSIENT, "The site's servers could not be reached.")
+                            fail(context, id, FailureKind.TRANSIENT, "The site's servers could not be reached.", self)
                             return
                         }
-                        waitForNetwork(id, offlineStreak++)
+                        waitForNetwork(id, offlineStreak++, self)
                     }
 
                     // The site changed shape. A newer engine usually already knows about
@@ -320,7 +565,7 @@ object Downloads {
                         if (!selfHealedThisJob && (refreshedSinceStart || selfHeal(context, log))) {
                             selfHealedThisJob = true
                         } else {
-                            fail(context, id, kind, error?.message)
+                            fail(context, id, kind, error?.message, self)
                             return
                         }
                     }
@@ -328,35 +573,43 @@ object Downloads {
                     FailureKind.TRANSIENT -> {
                         val attempts = _jobs.value.firstOrNull { it.id == id }?.attempts ?: 0
                         if (attempts >= BACKOFF_MS.size) {
-                            fail(context, id, kind, error?.message)
+                            fail(context, id, kind, error?.message, self)
                             return
                         }
                         val wait = BACKOFF_MS[attempts]
-                        mutate(id) {
-                            it.copy(
-                                status = JobStatus.WAITING,
-                                attempts = it.attempts + 1,
-                                resumeAt = System.currentTimeMillis() + wait,
-                                statusLine = "Retrying in ${formatEta(wait / 1000)}",
-                            )
-                        }
+                        if (!mutateOwned(id, self) {
+                                it.copy(
+                                    status = JobStatus.WAITING,
+                                    attempts = it.attempts + 1,
+                                    resumeAt = System.currentTimeMillis() + wait,
+                                    statusLine = "Retrying in ${formatEta(wait / 1000)}",
+                                )
+                            }) return
                         persist()
                         log("transient failure; retrying in ${wait / 1000}s")
                         delay(wait)
+                        coroutineContext.ensureActive()
+                        if (!ownsJob()) return
                         // The countdown has reached zero; if both slots are busy the card
                         // must say so instead of freezing on "Retrying in 30s".
                         if (gate.availablePermits == 0) {
-                            mutate(id) { it.copy(statusLine = "Waiting for a free slot", resumeAt = 0L) }
+                            mutateOwned(id, self) {
+                                it.copy(statusLine = "Waiting for a free slot", resumeAt = 0L)
+                            }
                         }
                     }
 
                     FailureKind.GEO_BLOCKED, FailureKind.PERMANENT -> {
-                        fail(context, id, kind, error?.message)
+                        fail(context, id, kind, error?.message, self)
                         return
                     }
                 }
             }
         } catch (e: CancellationException) {
+            // cancel() and pauseForSystemLimit() detach the worker from [running] before
+            // cancelling it, so a detached worker must not touch the job: cancel() already
+            // marked it CANCELLED, pause already marked it WAITING. Only a cancellation that
+            // arrives while this worker is still the registered owner is handled here.
             if (ownsJob()) {
                 mutate(id) {
                     if (it.isTerminal) it else it.copy(status = JobStatus.CANCELLED, statusLine = "Cancelled")
@@ -365,16 +618,22 @@ object Downloads {
             }
         } catch (e: Exception) {
             Log.e(TAG, "job $id crashed", e)
-            fail(context, id, Failures.classify(e.message), e.message)
+            // A superseded/removed worker (e.g. Retry replaced it) must not fail the new job.
+            if (ownsJob()) fail(context, id, Failures.classify(e.message), e.message, self)
         } finally {
+            activeProcesses.remove(id, processId)
             // Only clear the scratch space once the job is genuinely over. A job that is
             // merely parked keeps its `.part` so a retry - or a restore after a process
-            // kill - resumes instead of starting over. A superseded worker touches nothing.
-            if (ownsJob()) {
-                if (_jobs.value.firstOrNull { it.id == id }?.isTerminal != false) {
-                    workDir.deleteRecursively()
+            // kill - resumes instead of starting over. A job superseded by Retry keeps its
+            // directory because the new worker may be using it. The check and the delete
+            // run under queueLock, which Retry/launchWorker also take to register a new
+            // worker, so a Retry cannot slip in between the check and the delete.
+            synchronized(queueLock) {
+                if (running[id] === self) running.remove(id)
+                val current = _jobs.value.firstOrNull { it.id == id }
+                if ((current == null || current.isTerminal) && running[id] == null) {
+                    runCatching { workDir.deleteRecursively() }
                 }
-                running.remove(id)
             }
         }
     }
@@ -383,22 +642,30 @@ object Downloads {
     private suspend fun fetch(
         context: Context,
         id: String,
+        owner: Job,
+        processId: String,
         workDir: File,
         log: (String) -> Unit,
     ): Result<List<File>> {
         val job = _jobs.value.firstOrNull { it.id == id }
             ?: return Result.failure(IllegalStateException("job vanished"))
 
-        if (job.spec.mode == MediaMode.PHOTO) return fetchPhotos(job.spec.url, workDir, id, log)
+        if (job.spec.mode == MediaMode.PHOTO) {
+            return fetchPhotos(job.spec.url, workDir, processId, id, log)
+        }
 
         val result = YtDlpEngine.download(
             context = context,
             spec = job.spec,
             destination = workDir,
-            processId = id,
+            processId = processId,
             log = log,
             onProgress = { percent, eta ->
-                mutate(id) { it.copy(progress = percent, statusLine = progressLabel(percent, eta)) }
+                // Owner-guarded: a stale worker past its cancellation check must not write
+                // progress onto the job a newer Retry worker just re-queued.
+                mutateOwned(id, owner) {
+                    it.copy(progress = percent, statusLine = progressLabel(percent, eta))
+                }
             },
         )
 
@@ -407,8 +674,8 @@ object Downloads {
         val error = result.exceptionOrNull()
         if (error != null && YtDlpEngine.isNoVideoError(error.message)) {
             log("no video in this post - saving pictures instead")
-            mutate(id) { it.copy(statusLine = "Saving pictures") }
-            return fetchPhotos(job.spec.url, workDir, id, log)
+            mutateOwned(id, owner) { it.copy(statusLine = "Saving pictures") }
+            return fetchPhotos(job.spec.url, workDir, processId, id, log)
         }
         return result
     }
@@ -416,12 +683,13 @@ object Downloads {
     private suspend fun fetchPhotos(
         url: String,
         workDir: File,
+        processId: String,
         id: String,
         log: (String) -> Unit,
     ): Result<List<File>> {
         val context = appContext ?: return Result.failure(IllegalStateException("no context"))
 
-        val viaEngine = YtDlpEngine.downloadImages(context, url, workDir, id, log)
+        val viaEngine = YtDlpEngine.downloadImages(context, url, workDir, processId, log)
         viaEngine.getOrNull()?.takeIf { it.isNotEmpty() }?.let { return Result.success(it) }
 
         log("yt-dlp returned no images; trying the direct extractors")
@@ -436,8 +704,8 @@ object Downloads {
     }
 
     /** Publishes the finished files into the user's library. */
-    private fun publish(context: Context, id: String, files: List<File>) {
-        if (!mutateIfLive(id) {
+    private fun publish(context: Context, id: String, files: List<File>, owner: Job) {
+        if (!mutateIfLive(id, owner) {
                 it.copy(status = JobStatus.SAVING, statusLine = "Saving to your library", progress = 100f)
             }
         ) return
@@ -451,18 +719,34 @@ object Downloads {
                 .onSuccess { uris.add(it.uri); names.add(it.displayName) }
                 .onFailure { e ->
                     saveError = e.message ?: "Could not save ${file.name}"
-                    appendLog(id, "save failed: ${e.message}")
+                    appendLog(id, owner, "save failed: ${e.message}")
                 }
         }
 
         if (uris.isEmpty()) {
-            fail(context, id, FailureKind.PERMANENT, saveError ?: "Could not save the download")
+            fail(context, id, FailureKind.PERMANENT, saveError ?: "Could not save the download", owner)
             return
         }
 
         val partial = saveError?.takeIf { uris.size < files.size }
-        val done = mutateIfLive(id) {
+        val done = mutateIfLive(id, owner) {
+            // Some extractors return flat playlist entries without titles (SoundCloud sets
+            // are one). Now that the real filename is known, replace the placeholder with
+            // the filename stem (minus the "007 - " ordering prefix). An explicit flag is
+            // used instead of sniffing the title, so a real title starting with "Item "
+            // is never rewritten.
+            val displayTitle = if (it.isPlaylistEntry && it.titleIsPlaceholder) {
+                names.firstOrNull()
+                    ?.substringBeforeLast('.')
+                    ?.replace(PLAYLIST_PREFIX, "")
+                    ?.takeIf { name -> name.isNotBlank() }
+                    ?: it.title
+            } else {
+                it.title
+            }
             it.copy(
+                title = displayTitle,
+                titleIsPlaceholder = false,
                 status = JobStatus.COMPLETED,
                 statusLine = if (uris.size > 1) "Saved ${uris.size} files to ${MediaStoreWriter.ALBUM}"
                 else "Saved to ${MediaStoreWriter.ALBUM}",
@@ -522,26 +806,24 @@ object Downloads {
         }.onFailure { Log.w(TAG, "could not start foreground service: ${it.message}") }
     }
 
-    /** Parks a job without failing it: nothing is wrong, it just cannot proceed yet. */
-    private fun park(id: String, message: String) {
-        mutate(id) { it.copy(status = JobStatus.WAITING, statusLine = message, resumeAt = 0L) }
-        persist()
-    }
-
     /**
      * Parks the job until the phone is online, then a little longer - see [OFFLINE_GRACE_MS].
-     * [streak] is how many consecutive attempts have already ended offline.
+     * [streak] is how many consecutive attempts have already ended offline. Every mutation
+     * is guarded by worker [owner]: a Cancel landing just before the park must win.
      */
-    private suspend fun waitForNetwork(id: String, streak: Int) {
-        park(id, "Waiting for a connection")
+    private suspend fun waitForNetwork(id: String, streak: Int, owner: Job) {
+        if (!mutateOwned(id, owner) {
+                it.copy(status = JobStatus.WAITING, statusLine = "Waiting for a connection", resumeAt = 0L)
+            }) return
+        persist()
         Connectivity.awaitOnline()
-        mutate(id) { it.copy(statusLine = "Reconnecting") }
+        if (!mutateOwned(id, owner) { it.copy(statusLine = "Reconnecting") }) return
         delay(OFFLINE_GRACE_MS shl minOf(streak, OFFLINE_GRACE_MAX_DOUBLINGS))
     }
 
-    private fun fail(context: Context, id: String, kind: FailureKind, raw: String?) {
+    private fun fail(context: Context, id: String, kind: FailureKind, raw: String?, owner: Job) {
         val message = Failures.userMessage(kind, raw)
-        val changed = mutateIfLive(id) {
+        val changed = mutateIfLive(id, owner) {
             it.copy(status = JobStatus.FAILED, statusLine = "Failed", error = message)
         }
         persist()
@@ -549,7 +831,48 @@ object Downloads {
     }
 
     private fun notifyDone(context: Context, id: String) {
-        _jobs.value.firstOrNull { it.id == id }?.let { Notifications.notifyFinished(context, it) }
+        val job = _jobs.value.firstOrNull { it.id == id } ?: return
+        val playlistId = job.playlistId
+        if (playlistId == null) {
+            Notifications.notifyFinished(context, job)
+        } else {
+            maybeNotifyPlaylist(context, playlistId)
+        }
+    }
+
+    /**
+     * One summary notification for the whole playlist, posted only once every entry has
+     * reached a terminal state (saved, failed or cancelled). 182 entries must not fire 182
+     * separate notifications, and a Cancel that ends the run must still announce what was
+     * saved. [notifiedPlaylists] makes it exactly-once even when two entries finish together.
+     */
+    private fun maybeNotifyPlaylist(context: Context, playlistId: String) {
+        // Check "is every entry terminal?", mark notified and post under one lock, after the
+        // state mutation completed. A sibling that finishes together either sees the active
+        // entry and returns (letting that entry's completion post), or waits for the claim
+        // and then no-ops. Retry/removePlaylist/clearFinished take the same lock, so an old
+        // summary cannot be posted after the playlist was re-queued or removed.
+        synchronized(notifyLock) {
+            val group = _jobs.value.filter { it.playlistId == playlistId }
+            if (group.isEmpty() || group.any { it.isActive }) return
+            if (!notifiedPlaylists.add(playlistId)) return
+            val saved = group.count { it.status == JobStatus.COMPLETED }
+            val failed = group.count { it.status == JobStatus.FAILED }
+            // All-cancelled playlists stay silent; the id stays claimed until Retry removes
+            // it under notifyLock, so a later completion can notify again.
+            if (saved == 0 && failed == 0) return
+            val cancelled = group.count { it.status == JobStatus.CANCELLED }
+            Notifications.notifyPlaylistFinished(
+                context = context,
+                playlistId = playlistId,
+                title = group.firstOrNull()?.playlistTitle ?: "Playlist",
+                total = group.size,
+                saved = saved,
+                failed = failed,
+                cancelled = cancelled,
+                firstError = group.firstOrNull { it.status == JobStatus.FAILED }?.error,
+            )
+        }
     }
 
     private fun persist() {
@@ -558,8 +881,9 @@ object Downloads {
 
     private fun progressLabel(percent: Float, eta: Long): String {
         val pct = percent.coerceIn(0f, 100f)
-        return if (eta > 0) "%.1f%% · %s left".format(pct, formatEta(eta))
-        else "%.1f%%".format(pct)
+        // Locale.ROOT: an Arabic/Hindi locale must not turn progress digits non-ASCII.
+        return if (eta > 0) String.format(Locale.ROOT, "%.1f%% · %s left", pct, formatEta(eta))
+        else String.format(Locale.ROOT, "%.1f%%", pct)
     }
 
     private fun formatEta(seconds: Long): String = when {
@@ -568,10 +892,14 @@ object Downloads {
         else -> "${seconds}s"
     }
 
-    private fun appendLog(id: String, line: String) = mutate(id) { job ->
+    private fun appendLog(id: String, owner: Job?, line: String) {
         val trimmed = line.trim()
-        if (trimmed.isEmpty()) job
-        else job.copy(log = (job.log + trimmed).takeLast(MAX_LOG_LINES))
+        if (trimmed.isEmpty()) return
+        val transform: (DownloadJob) -> DownloadJob = { job ->
+            job.copy(log = (job.log + trimmed).takeLast(MAX_LOG_LINES))
+        }
+        // Owner-guarded on the worker path, so a stale worker cannot append to a re-queued job.
+        if (owner != null) mutateOwned(id, owner, transform) else mutate(id, transform)
     }
 
     private inline fun mutate(id: String, crossinline transform: (DownloadJob) -> DownloadJob) {
@@ -579,16 +907,64 @@ object Downloads {
     }
 
     /**
-     * Like [mutate], but refuses to touch a job that has already reached a terminal state.
-     * This is what stops a Cancel pressed during "Saving" from being overwritten by the
-     * COMPLETED that the non-suspending MediaStore copy writes a moment later.
-     * Returns whether the change was applied.
+     * Worker-side mutation that only lands while [owner] is still the registered worker
+     * for the job. The ownership check happens *inside* the atomic state update, so once
+     * cancel()/pauseForSystemLimit() detach the worker from [running] a stale worker can
+     * no longer overwrite the state its replacement or cancel just set.
+     * Returns whether the job was found and updated.
      */
-    private inline fun mutateIfLive(id: String, crossinline transform: (DownloadJob) -> DownloadJob): Boolean {
+    private inline fun mutateOwned(id: String, owner: Job, crossinline transform: (DownloadJob) -> DownloadJob): Boolean {
         var applied = false
         _jobs.update { list ->
-            list.map {
-                if (it.id == id && !it.isTerminal) { applied = true; transform(it) } else it
+            if (running[id] !== owner) {
+                applied = false
+                list
+            } else {
+                var changed = false
+                val next = list.map {
+                    if (it.id == id) {
+                        changed = true
+                        transform(it)
+                    } else {
+                        it
+                    }
+                }
+                applied = changed
+                next
+            }
+        }
+        return applied
+    }
+
+    /**
+     * Like [mutate], but refuses to touch a job that has already reached a terminal state
+     * (or, when [owner] is given, a job whose worker has been replaced/detached). This is
+     * what stops a Cancel pressed during "Saving" from being overwritten by the COMPLETED
+     * that the non-suspending MediaStore copy writes a moment later.
+     * Returns whether the change was applied.
+     */
+    private inline fun mutateIfLive(
+        id: String,
+        owner: Job? = null,
+        crossinline transform: (DownloadJob) -> DownloadJob,
+    ): Boolean {
+        var applied = false
+        _jobs.update { list ->
+            if (owner != null && running[id] !== owner) {
+                applied = false
+                list
+            } else {
+                var changed = false
+                val next = list.map {
+                    if (it.id == id && !it.isTerminal) {
+                        changed = true
+                        transform(it)
+                    } else {
+                        it
+                    }
+                }
+                applied = changed
+                next
             }
         }
         return applied

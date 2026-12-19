@@ -36,7 +36,13 @@ object JobStore {
 
     private const val TAG = "JobStore"
     private const val FILE_NAME = "queue.json"
-    private const val MAX_ENTRIES = 200
+
+    /**
+     * Upper bound on remembered *terminal* jobs. Active jobs are never dropped: a playlist
+     * can have hundreds of queued entries, and truncating them would make the rest of a
+     * playlist vanish from the queue on the next process restart.
+     */
+    private const val MAX_ENTRIES = 1000
 
     /** Terminal jobs keep a tail of their log across restarts so "Show log" survives. */
     private const val LOG_LINES_KEPT = 80
@@ -63,8 +69,11 @@ object JobStore {
         var out: java.io.FileOutputStream? = null
         try {
             val array = JSONArray()
-            // Newest last; cap so a long history cannot grow without bound.
-            jobs.takeLast(MAX_ENTRIES).forEach { array.put(toJson(it)) }
+            // Newest last; remember up to MAX_ENTRIES finished jobs, but keep every active one.
+            val keptTerminal = jobs.filter { it.isTerminal }.takeLast(MAX_ENTRIES).map { it.id }.toSet()
+            jobs.forEach { job ->
+                if (!job.isTerminal || job.id in keptTerminal) array.put(toJson(job))
+            }
             out = atomic.startWrite()
             out.write(array.toString().toByteArray())
             atomic.finishWrite(out)
@@ -100,7 +109,20 @@ object JobStore {
         put("resumeAt", job.resumeAt)
         put("outputNames", JSONArray(job.outputNames))
         put("outputUris", JSONArray(job.outputUris.map { it.toString() }))
-        if (job.isTerminal) put("log", JSONArray(job.log.takeLast(LOG_LINES_KEPT)))
+        put("playlistId", job.playlistId ?: JSONObject.NULL)
+        put("playlistTitle", job.playlistTitle ?: JSONObject.NULL)
+        put("playlistIndex", job.playlistIndex)
+        put("playlistCount", job.playlistCount)
+        put("titleIsPlaceholder", job.titleIsPlaceholder)
+        // Failed and cancelled entries keep their log across restarts. A finished playlist
+        // entry drops it: hundreds of successful entries x 80 lines would bloat queue.json
+        // for no diagnostic value.
+        val keepLog = when (job.status) {
+            JobStatus.FAILED, JobStatus.CANCELLED -> true
+            JobStatus.COMPLETED -> job.playlistId == null
+            else -> false
+        }
+        if (keepLog) put("log", JSONArray(job.log.takeLast(LOG_LINES_KEPT)))
         put("spec", JSONObject().apply {
             put("url", job.spec.url)
             put("mode", job.spec.mode.name)
@@ -109,6 +131,8 @@ object JobStore {
             put("audioFormat", job.spec.audioFormat.name)
             put("embedSubtitles", job.spec.embedSubtitles)
             put("expectedHeight", job.spec.expectedHeight ?: JSONObject.NULL)
+            put("playlistIndex", job.spec.playlistIndex ?: JSONObject.NULL)
+            put("playlistSize", job.spec.playlistSize ?: JSONObject.NULL)
         })
     }
 
@@ -122,6 +146,8 @@ object JobStore {
             audioFormat = enumOr(s.optString("audioFormat"), AudioFormat.M4A_BEST),
             embedSubtitles = s.optBoolean("embedSubtitles", true),
             expectedHeight = s.optInt("expectedHeight").takeIf { !s.isNull("expectedHeight") && it > 0 },
+            playlistIndex = s.optInt("playlistIndex").takeIf { !s.isNull("playlistIndex") && it > 0 },
+            playlistSize = s.optInt("playlistSize").takeIf { !s.isNull("playlistSize") && it > 0 },
         )
 
         val saved = enumOr(o.optString("status"), JobStatus.QUEUED)
@@ -141,6 +167,11 @@ object JobStore {
             outputNames = o.optJSONArray("outputNames").toStringList(),
             outputUris = o.optJSONArray("outputUris").toStringList().map(Uri::parse),
             log = o.optJSONArray("log").toStringList(),
+            playlistId = o.stringOrNull("playlistId"),
+            playlistTitle = o.stringOrNull("playlistTitle"),
+            playlistIndex = o.optInt("playlistIndex", 0),
+            playlistCount = o.optInt("playlistCount", 0),
+            titleIsPlaceholder = o.optBoolean("titleIsPlaceholder", false),
         )
     }.getOrNull()
 

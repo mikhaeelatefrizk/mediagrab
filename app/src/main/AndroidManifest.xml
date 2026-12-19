@@ -45,6 +45,7 @@
             android:excludeFromRecents="true"
             android:launchMode="singleTask"
             android:noHistory="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale|layoutDirection|locale|colorMode"
             android:taskAffinity=""
             android:theme="@style/Theme.MediaGrab.Transparent">
 

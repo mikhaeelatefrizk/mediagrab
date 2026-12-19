@@ -112,26 +112,46 @@ object Notifications {
         NotificationCompat.Builder(context, CHANNEL_PROGRESS).apply {
             val active = jobs.filter { it.isActive }
             val lead = active.firstOrNull()
+            val playlistGroup = lead?.playlistId?.let { pid -> jobs.filter { it.playlistId == pid } }
             setSmallIcon(R.drawable.ic_download)
-            setContentTitle(
-                when {
-                    active.size > 1 -> "Downloading ${active.size} items"
-                    lead != null -> lead.title
-                    else -> "Working..."
-                }
-            )
-            setContentText(lead?.statusLine ?: "Preparing")
             setOngoing(true)
             setOnlyAlertOnce(true)
             setContentIntent(openAppIntent(context))
             setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            when {
-                lead != null && lead.status == JobStatus.RUNNING && lead.progress > 0f ->
-                    setProgress(100, lead.progress.toInt().coerceIn(0, 100), false)
-                // A parked job shows no spinner: nothing is happening until the network or
-                // the backoff timer says so, and a spinning bar would imply otherwise.
-                lead != null && lead.status == JobStatus.WAITING -> setProgress(0, 0, false)
-                else -> setProgress(0, 0, true)
+            if (lead != null && playlistGroup != null) {
+                val total = playlistGroup.size
+                val saved = playlistGroup.count { it.status == JobStatus.COMPLETED }
+                val overall = playlistGroup.sumOf { job ->
+                    when {
+                        job.status == JobStatus.COMPLETED -> 100.0
+                        job.isActive -> job.progress.toDouble()
+                        else -> 0.0
+                    }
+                } / total
+                setContentTitle(lead.playlistTitle ?: "Playlist")
+                setContentText("$saved of $total saved · ${lead.statusLine}")
+                when {
+                    lead.status == JobStatus.WAITING -> setProgress(0, 0, false)
+                    overall > 0.0 -> setProgress(100, overall.toInt().coerceIn(0, 100), false)
+                    else -> setProgress(0, 0, true)
+                }
+            } else {
+                setContentTitle(
+                    when {
+                        active.size > 1 -> "Downloading ${active.size} items"
+                        lead != null -> lead.title
+                        else -> "Working..."
+                    }
+                )
+                setContentText(lead?.statusLine ?: "Preparing")
+                when {
+                    lead != null && lead.status == JobStatus.RUNNING && lead.progress > 0f ->
+                        setProgress(100, lead.progress.toInt().coerceIn(0, 100), false)
+                    // A parked job shows no spinner: nothing is happening until the network or
+                    // the backoff timer says so, and a spinning bar would imply otherwise.
+                    lead != null && lead.status == JobStatus.WAITING -> setProgress(0, 0, false)
+                    else -> setProgress(0, 0, true)
+                }
             }
         }.build()
 
@@ -171,5 +191,45 @@ object Notifications {
         }
 
         post(context, job.id.hashCode(), builder.build())
+    }
+
+    /** One summary notification once every entry of a playlist has finished. */
+    fun notifyPlaylistFinished(
+        context: Context,
+        playlistId: String,
+        title: String,
+        total: Int,
+        saved: Int,
+        failed: Int,
+        cancelled: Int = 0,
+        firstError: String?,
+    ) {
+        val headline = when {
+            failed == 0 && cancelled == 0 -> "Playlist saved"
+            failed == 0 && saved > 0 -> "Playlist finished"
+            saved > 0 -> "Playlist finished with issues"
+            else -> "Playlist failed"
+        }
+        val summary = buildString {
+            append("$saved of $total items saved to ${MediaStoreWriter.ALBUM}")
+            if (failed > 0) append(" · $failed failed")
+            if (cancelled > 0) append(" · $cancelled cancelled")
+        }
+        val details = buildString {
+            append(summary)
+            firstError?.takeIf { it.isNotBlank() }?.let { append("\n").append(it) }
+        }
+        val notification = NotificationCompat.Builder(context, CHANNEL_DONE)
+            .setSmallIcon(R.drawable.ic_download)
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent(context))
+            .setContentTitle(headline)
+            .setContentText("$title · $summary")
+            .setStyle(
+                NotificationCompat.BigTextStyle()
+                    .bigText("$title\n$details")
+            )
+            .build()
+        post(context, playlistId.hashCode(), notification)
     }
 }

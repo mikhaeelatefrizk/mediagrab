@@ -1,8 +1,8 @@
 # MediaGrab
 
-A self-contained Android media downloader for the Galaxy S25. Share any link to it, pick
-**Video** or **Audio**, and it saves the highest-quality version straight into your Gallery
-or Music. No websites, no accounts, no ads, no size limits.
+A self-contained Android media downloader for the Galaxy S25. Share any link — or a whole
+playlist — to it, pick **Video** or **Audio**, and it saves the highest-quality version
+straight into your Gallery or Music. No websites, no accounts, no ads, no size limits.
 
 Everything runs on the phone: it bundles Python 3.12, yt-dlp, ffmpeg and a QuickJS engine,
 so it works anywhere without a PC.
@@ -75,6 +75,12 @@ pairing code*):
 C:\Android\Sdk\platform-tools\adb.exe pair 192.168.1.x:PORT
 ```
 
+Pure parsing/classification logic has JVM unit tests:
+
+```bash
+.\gradlew.bat testReleaseUnitTest
+```
+
 Local builds carry no `UPDATE_TOKEN` unless you set the `UPDATE_TOKEN` environment variable
 for the build, so the in-app updater reports "not configured" for them.
 `MediaGrab.apk` in the project root is the last hand-built signed release (v1.0); the real
@@ -90,7 +96,7 @@ feed is GitHub Releases.
 | `engine/Quality.kt` | Format selection - the "highest quality" policy and the quality floor. |
 | `engine/MediaInfo.kt` | Parses the metadata probe; decides whether a link is video or pictures. |
 | `core/Failures.kt` | Classifies every failure: offline / transient / extraction / geo / permanent. |
-| `download/Downloads.kt` | The queue: retries with backoff, parks offline, self-heals the engine, resumes. |
+| `download/Downloads.kt` | The queue: playlist batches, retries with backoff, parks offline, self-heals the engine, resumes. |
 | `download/DownloadService.kt` | Foreground service + wake lock so a download survives everything being closed. |
 | `core/JobStore.kt` | Persists the queue atomically so a process kill resumes rather than forgets. |
 | `core/Connectivity.kt` | Knows when the phone is actually online. |
@@ -147,6 +153,29 @@ M4A default, not higher - it re-encodes already-lossy audio.
 Facebook title every post "Video by <account>", so the post code is appended -
 `Video by someone [DbvpQNIqX8q].mp4` - which keeps four different reels from one account
 from collapsing into `name (1)`, `(2)`, `(3)`, and lets you find the original post again.
+Playlist entries get a zero-padded numeric prefix sized to the list (`01 - Title.mp4` for a
+2-item playlist, widening to `001 - ...` at 100+ items) so they keep playlist order in
+Gallery/Music.
+
+### Playlists
+
+Paste a playlist link into the home screen, or share one, and choose **Video** or **Audio**.
+The same Settings (quality cap, video profile, audio format, subtitles) apply to every entry.
+
+- The probe uses `--flat-playlist`, so listing a 182-video playlist takes seconds and a few
+  hundred KB instead of the four minutes / 54 MB a full metadata expansion used to cost.
+- A `watch?v=...&list=...` link shared on its own keeps the single-video choice, and also
+  offers **the whole playlist** as a separate card once its entry list has loaded (both probes
+  run in parallel). Pasting that link into the home box downloads the single video.
+- Each entry becomes its own queue job sharing a playlist id. That means one retry ladder,
+  offline parking, backoff, self-heal, resume and failure state **per entry**: one private or
+  deleted video fails alone while the rest of the playlist still downloads, and a process
+  kill resumes at the first unfinished entry with its `.part` intact.
+- The home screen shows one playlist card with aggregate progress, success/failure counts,
+  Cancel, Retry failed, Remove, Open and Share all; expand it to see and control individual
+  entries. Notifications are one summary when the playlist finishes, not one per entry.
+- Playlist links are persisted in `queue.json`; active jobs are never dropped by the history
+  cap. Each entry's `.part` lives in its own work directory so entries cannot collide.
 
 ### How photos work
 
@@ -198,10 +227,51 @@ The goal is that a download is something you start once and stop thinking about.
 - **Nightly engine by default** - site fixes reach yt-dlp's nightly channel within days;
   stable lands every few weeks. A picker in Settings switches channels and updates at once.
 - **Android 15's six-hour background cap** parks the queue with a clear notification;
-  opening the app resumes it.
+  opening the app resumes it. The worker detached during a pause can no longer overwrite the
+  parked state with CANCELLED (a root-cause bug fixed in 1.0.5).
+- **Cancelling actually stops yt-dlp** - cancellation is checked before and during the
+  blocking engine call, and the process is killed by id, so a cancelled job cannot keep
+  downloading in the background.
+- **Photos are confirmed, not guessed** - an image host's post only counts as pictures when
+  yt-dlp either stayed silent or said "There is no video in this post"; a rate-limit or
+  login warning with leftover thumbnails is surfaced as that failure instead.
 
 **Errors you actually see are real ones.** A job only reaches FAILED when it is genuinely
 unrecoverable, and the message says which: private, deleted, age-restricted, or unsupported.
+
+### Failure history (root causes fixed)
+
+The issues below were each seen on a real device or a real engine run; every one is fixed
+at its cause and kept as a regression guard where it is pure logic (see `app/src/test`).
+
+| Failure seen | Root cause | Fix |
+| --- | --- | --- |
+| 4K YouTube request silently saved 360p | Next retry client served format 18 after a 403 | Quality floor on strict rungs; floorless rungs only at the end |
+| Instagram reel DASH pair 404'd twice | Retrying re-used the same dead stream URLs | `progressive` ladder rung chooses a different single-file format |
+| Instagram photo posts could not be saved | yt-dlp refuses image posts without `--ignore-no-formats-error`; plain HTTP scraping is dead | `--write-thumbnail --yes-playlist` + image-host confirmation |
+| Private/deleted YouTube looked like a photo | The same ignore flag silenced playability errors | Real warning surfaced unless the extractor confirmed "no video in this post" |
+| Subtitles silently stopped being saved | `--compat-options no-keep-subs` disables subtitle download | Removed; `--embed-subs --sub-langs all,-live_chat` |
+| Reels from one account collided as `name (1)`, `(2)` | Instagram's generic "Video by account" title | Post id appended for Instagram/Facebook |
+| "null" codec string counted as a real stream | Android `optString` coerces JSON null to `"null"` | `optStringOrNull` helper |
+| Raw multi-page stderr reached the UI | Library throws raw stderr | Last `ERROR:` line, boilerplate tail stripped, honest messages |
+| Private/rate-limit errors were called permanent | Permanent words matched before "try again later"/429 | Transient-first classification, hard-wall check |
+| Link lost after airplane mode | Reconnected network validated before DNS worked | Park as WAITING + exponential offline grace + streak limit |
+| Queue vanished after process kill | In-memory only | Atomic `queue.json` + work dirs + `.part` resume |
+| Two writers corrupted the queue file | Shared temp file race | Single writer coroutine + `AtomicFile` |
+| Notification rate-limit "Shedding" | Re-posted on every progress tick | One-second collector cadence + signature check |
+| TikTok failed on latest stable yt-dlp | Stable lags site changes by weeks | Nightly channel default + daily auto-update + self-heal on extraction failure |
+| Engine update raced an active download | Library replaces archive in place while Python imports it | Permits make update and downloads mutually exclusive |
+| YouTube failed with JS-runtime warning | yt-dlp needs QuickJS; Android ships none | Bundled libqjs verified by executing it in Settings |
+| Wi-Fi lock did nothing | `WIFI_MODE_FULL_HIGH_PERF` ignored on Android 14+ | Removed; partial wake lock + FGS |
+| Six-hour FGS cap left jobs CANCELLED | Detached worker's cancellation handler overwrote the parked WAITING state | Worker ownership + detach-before-cancel; parked job survives (fixed 1.0.5) |
+| Sharing a playlist hung for minutes / downloaded nothing useful | Probe/download forced `--no-playlist`, full 54 MB playlist dump | Flat probe, playlist detection, per-entry jobs, group UI (added 1.0.5) |
+| Playlists longer than 200 items lost entries after restart | JobStore truncated the whole queue to the newest 200 | Keep every active job; cap only finished history (fixed 1.0.5) |
+| Cancelled job could finish downloading in the background | Blocking yt-dlp call did not observe coroutine cancellation | Pre/periodic active check kills the process by id (fixed 1.0.5) |
+| "Save pictures instead" on an unreadable playlist saved every entry's thumbnail | Playlist-like links were offered the photo fallback; PHOTO mode fell through to one playlist URL | Photo option suppressed for playlist-like links unless the probe found pictures; PHOTO re-probes and only enqueues a confirmed photo post (fixed 1.0.5) |
+| Playlist summary could be posted twice or after Retry/Remove | "All entries finished?" check, notified mark and post were not one critical section | Finished-check, notified mark and post run in one `notifyLock` critical section shared with Retry/Remove/Clear (fixed 1.0.5) |
+| Retry followed immediately by Cancel could leave a job stuck QUEUED | Worker registration and the QUEUED state transition were separate critical sections | Registration, QUEUED state and notified-mark reset happen atomically under the locks; Cancel either wins cleanly before or cancels the fresh worker after (fixed 1.0.5) |
+| Cancelled entry could leave its scratch dir behind | Cancel's state mutation and cleanup decision were separate | Detach, kill, CANCELLED state and cleanup decision happen in one `queueLock` block (fixed 1.0.5) |
+| Share sheet closed before enqueue finished | Follow-up playlist probe could call `startForegroundService` from the background; an old enqueue could close a newer share | Sheet shows "Starting download..." with dismissal blocked until enqueue completes; share serial guards a newer share (fixed 1.0.5) |
 
 ## Known limits
 
@@ -213,6 +283,12 @@ unrecoverable, and the message says which: private, deleted, age-restricted, or 
 - **Deleted content** is gone; nothing can fetch it.
 - **YouTube is adversarial.** The daily update, self-healing and the ladder absorb most of
   it; occasional breakage between nightly builds is inherent.
+- **Playlists download every entry.** There is no per-entry picker yet; deleted/private
+  entries fail individually and the playlist card reports how many failed (Retry failed
+  re-queues just those). Playlist entries are probed flat, so the per-entry quality floor
+  has no probed height - each entry takes the best format its first working client offers,
+  still respecting the resolution cap. A very large playlist can hit Android's six-hour
+  background cap and resume when the app is opened, like any other queue.
 - **App updates need one tap.** Android does not let a sideloaded app silently replace
   itself. MediaGrab downloads and verifies the new version by itself and then shows the
   system install confirmation; a single tap on **Install** finishes the update. The check runs

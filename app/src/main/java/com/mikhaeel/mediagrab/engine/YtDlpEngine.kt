@@ -13,8 +13,12 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
+import kotlin.coroutines.coroutineContext
 
 /**
  * Everything that talks to yt-dlp.
@@ -126,24 +130,38 @@ object YtDlpEngine {
 
     /**
      * Reads metadata without downloading. Used by the share sheet to decide whether the link
-     * is video, audio-only or a photo post, and to show a preview while the user chooses.
+     * is video, audio-only, a playlist or a photo post, and to show a preview while the user
+     * chooses.
+     *
+     * `--flat-playlist` is always on: on a playlist URL it makes yt-dlp list the entries
+     * without expanding every video's formats (a pure playlist used to take four minutes and
+     * dump 54 MB of JSON, where listing it takes a few seconds). On an ordinary video URL it
+     * changes nothing. For a `watch?v=...&list=...` link `--no-playlist` still selects the
+     * single video, preserving the existing behaviour; [forcePlaylist] flips that to list the
+     * whole playlist as an extra option.
      */
     suspend fun probe(
         context: Context,
         url: String,
         processId: String? = null,
         log: (String) -> Unit = {},
+        forcePlaylist: Boolean = false,
     ): Result<MediaInfo> = withContext(Dispatchers.IO) {
         ensureInitialized(context).onFailure { return@withContext Result.failure(it) }
 
+        val jobContext = coroutineContext
+        // Always have a kill handle, even for callers that did not pass a process id.
+        val cancelId = processId ?: "probe-${java.util.UUID.randomUUID()}"
         var firstFailure: RungFailure? = null
         // The probe ignores floor and format strategy, so only the client matters here;
         // running byte-identical invocations three times gained nothing.
         for (attempt in attemptPlan(url).distinctBy { it.extractorArgs }) {
             try {
+                jobContext.ensureActive()
                 val request = baseRequest(url).apply {
                     addOption("--dump-single-json")
-                    addOption("--no-playlist")
+                    addOption("--flat-playlist")
+                    if (forcePlaylist) addOption("--yes-playlist") else addOption("--no-playlist")
                     addOption("--skip-download")
                     // Without this, an image post dies on "There is no video in this post"
                     // and we never learn it is a photo. The flag downgrades that to a
@@ -153,7 +171,12 @@ object YtDlpEngine {
                 }
                 applyAttempt(request, attempt)
 
-                val response = YoutubeDL.execute(request, processId, false, null)
+                val response = YoutubeDL.execute(request, cancelId, false) { _, _, _ ->
+                    // Cancellation can arrive while the blocking execute() runs (e.g. the
+                    // user dismisses the share sheet). Kill the process so it stops promptly.
+                    if (!jobContext.isActive) cancel(cancelId)
+                }
+                jobContext.ensureActive()
                 val jsonLine = response.out.lineSequence()
                     .map { it.trim() }
                     .firstOrNull { it.startsWith("{") }
@@ -162,17 +185,35 @@ object YtDlpEngine {
                     )
 
                 val info = MediaInfo.parse(jsonLine)
+                val warnings = noMediaWarnings(response.err)
+                val warning = warnings.firstOrNull().orEmpty()
 
                 // `--ignore-no-formats-error` also silences every playability failure on
                 // sites like YouTube (private, removed, age-gated, bot check). Those arrive
                 // as "no formats" with placeholder thumbnails, and the real reason is in a
-                // WARNING line. Surface that instead of pretending the link is a photo.
-                if (info.hasNoMedia && !info.isPhotoOnly) {
-                    val warning = noMediaReason(response.err)
-                        .ifBlank { "This link has no downloadable media." }
-                    val kind = Failures.classify(warning)
-                    log("probe found no media via ${attempt.label}: $warning")
-                    if (firstFailure == null) firstFailure = RungFailure(warning, kind)
+                // WARNING line. A picture post is only confirmed when the extractor either
+                // said nothing or said "There is no video in this post" - not when it failed
+                // for another reason (rate limit, login wall) and still left thumbnails.
+                val photoConfirmed = isConfirmedPhoto(info, warnings)
+
+                if (info.isPlaylist && !photoConfirmed) {
+                    if (info.playlistEntries.isNotEmpty()) {
+                        log("probe ok (playlist, ${info.playlistEntries.size} items) via ${attempt.label}")
+                        return@withContext Result.success(info)
+                    }
+                    val message = warning.ifBlank { "This playlist has no downloadable items." }
+                    val kind = Failures.classify(message)
+                    log("empty playlist via ${attempt.label}: $message")
+                    if (firstFailure == null) firstFailure = RungFailure(message, kind)
+                    if (kind == FailureKind.OFFLINE) break
+                    continue
+                }
+
+                if (info.hasNoMedia && !photoConfirmed) {
+                    val message = warning.ifBlank { "This link has no downloadable media." }
+                    val kind = Failures.classify(message)
+                    log("probe found no media via ${attempt.label}: $message")
+                    if (firstFailure == null) firstFailure = RungFailure(message, kind)
                     // One client's verdict is not the site's: an "unavailable" from the web
                     // client is routinely playable through tv or web_embedded, exactly as the
                     // download ladder would find. Only a dead network ends the search early.
@@ -220,27 +261,36 @@ object YtDlpEngine {
         ensureInitialized(context).onFailure { return@withContext Result.failure(it) }
         destination.mkdirs()
 
+        val jobContext = coroutineContext
         var firstFailure: RungFailure? = null
         var lastProgress = -1f
         var lastEta = -1L
 
         for (attempt in distinctRungs(spec)) {
             try {
+                jobContext.ensureActive()
                 val request = buildDownloadRequest(spec, destination, attempt)
                 applyAttempt(request, attempt)
 
                 val floor = spec.qualityFloor()?.takeIf { attempt.enforceFloor }
                 log("downloading via ${attempt.label}" + (floor?.let { " (min ${it}p)" } ?: ""))
                 YoutubeDL.execute(request, processId, false) { progress, eta, line ->
-                    // The library re-sends the last known progress with every output line;
-                    // only forward genuine changes so the UI is not rewritten per log line.
-                    if (progress >= 0f && (progress != lastProgress || eta != lastEta)) {
-                        lastProgress = progress
-                        lastEta = eta
-                        onProgress(progress, eta)
+                    // Cancellation can arrive while the blocking execute() runs. Kill the
+                    // process rather than letting a cancelled download run to completion.
+                    if (!jobContext.isActive) {
+                        cancel(processId)
+                    } else {
+                        // The library re-sends the last known progress with every output line;
+                        // only forward genuine changes so the UI is not rewritten per log line.
+                        if (progress >= 0f && (progress != lastProgress || eta != lastEta)) {
+                            lastProgress = progress
+                            lastEta = eta
+                            onProgress(progress, eta)
+                        }
+                        if (line.isNotBlank()) log(line.trimEnd())
                     }
-                    if (line.isNotBlank()) log(line.trimEnd())
                 }
+                jobContext.ensureActive()
 
                 val produced = producedFor(destination, spec.mode)
                 if (produced.isNotEmpty()) {
@@ -302,7 +352,9 @@ object YtDlpEngine {
         ensureInitialized(context).onFailure { return@withContext Result.failure(it) }
         destination.mkdirs()
 
+        val jobContext = coroutineContext
         return@withContext try {
+            jobContext.ensureActive()
             val request = baseRequest(url).apply {
                 addOption("--ignore-no-formats-error")
                 addOption("--skip-download")
@@ -316,8 +368,13 @@ object YtDlpEngine {
 
             log("fetching images via yt-dlp")
             val response = YoutubeDL.execute(request, processId, false) { _, _, line ->
-                if (line.isNotBlank()) log(line.trimEnd())
+                if (!jobContext.isActive) {
+                    cancel(processId)
+                } else if (line.isNotBlank()) {
+                    log(line.trimEnd())
+                }
             }
+            jobContext.ensureActive()
 
             val images = producedFor(destination, MediaMode.PHOTO)
             if (images.isNotEmpty()) {
@@ -400,15 +457,31 @@ object YtDlpEngine {
      * appended, because otherwise every clip from one account overwrites into
      * `name (1).mp4`, `name (2).mp4` and becomes impossible to tell apart.
      */
-    private fun outputTemplate(url: String, forImages: Boolean = false): String {
+    private fun outputTemplate(
+        url: String,
+        forImages: Boolean = false,
+        playlistPrefix: String? = null,
+    ): String {
         // `%(playlist_index& {}|)s` renders " 2", " 3" ... for carousel slides and nothing
         // for a single item; a bare %(playlist_index)s would render the literal "NA".
         val index = if (forImages) "%(playlist_index& {}|)s" else ""
+        val prefix = playlistPrefix.orEmpty()
         return if (GENERIC_TITLE_HOSTS.any { url.contains(it, ignoreCase = true) }) {
-            "%(title).90B$index [%(id)s].%(ext)s"
+            "${prefix}%(title).90B$index [%(id)s].%(ext)s"
         } else {
-            "%(title).110B$index.%(ext)s"
+            "${prefix}%(title).110B$index.%(ext)s"
         }
+    }
+
+    /**
+     * "001 - " style prefix for playlist entries, so files sort in playlist order in the
+     * gallery/music app. Width grows with the playlist size (2 digits up to 99, 3 up to 999).
+     * Locale.ROOT matters here: an Arabic/Hindi locale would otherwise write non-ASCII digits.
+     */
+    private fun playlistPrefix(index: Int?, size: Int?): String? {
+        if (index == null || index <= 0) return null
+        val width = maxOf(2, (size ?: index).coerceAtLeast(1).toString().length)
+        return String.format(Locale.ROOT, "%0${width}d - ", index)
     }
 
     private fun buildDownloadRequest(
@@ -420,7 +493,7 @@ object YtDlpEngine {
             addOption("-P", destination.absolutePath)
             addOption("--no-overwrites")
             addOption("--no-playlist")
-            addOption("-o", outputTemplate(spec.url))
+            addOption("-o", outputTemplate(spec.url, playlistPrefix = playlistPrefix(spec.playlistIndex, spec.playlistSize)))
             // Parallel fragment fetching is where most of the speed comes from on YouTube's
             // DASH streams.
             addOption("--concurrent-fragments", "8")
@@ -555,20 +628,39 @@ object YtDlpEngine {
     }
 
     /**
-     * The site's own reason for a run that ended with no media. Under
+     * Every informative warning in a run's stderr, in order. Under
      * `--ignore-no-formats-error` yt-dlp prints the extractor's message first
      * ("[youtube] This video is unavailable") and then its own wrapper lines ("No video
-     * formats found!", "Requested format is not available"), which add nothing - so unlike
-     * errors, the *first* informative warning is the one to show.
+     * formats found!", "Requested format is not available"), which add nothing - so those
+     * wrapper lines are dropped. Unlike errors, the *first* remaining warning is the one
+     * to show; later ones may include the "no video in this post" confirmation.
      */
-    private fun noMediaReason(stderr: String): String =
+    internal fun noMediaWarnings(stderr: String): List<String> =
         stderr.lineSequence()
             .map { it.trim() }
             .filter { it.startsWith("WARNING:") }
             .map { it.removePrefix("WARNING:").trim() }
-            .firstOrNull { line -> WRAPPER_WARNINGS.none { it in line.lowercase() } }
-            ?.let(::tidy)
-            .orEmpty()
+            .filter { line ->
+                val lower = line.lowercase()
+                WRAPPER_WARNINGS.none { it in lower } &&
+                    !("yt-dlp version" in lower && "is older than" in lower)
+            }
+            .map(::tidy)
+            .filter { it.isNotBlank() }
+            .toList()
+
+    /**
+     * True only when the extractor confirmed an image post: it either stayed silent (apart
+     * from wrapper lines) or explicitly said there is no video in this post. Any other
+     * warning - rate limit, login wall, private video - means leftover thumbnails are not
+     * the post's pictures and the real failure must surface instead. Checking *all*
+     * warnings matters: a harmless notice printed before the confirmation must not turn a
+     * photo post into a failure.
+     */
+    internal fun isConfirmedPhoto(info: MediaInfo, warnings: List<String>): Boolean =
+        info.isPhotoOnly && (warnings.isEmpty() || warnings.any { isNoVideoError(it) })
+
+    private fun noMediaReason(stderr: String): String = noMediaWarnings(stderr).firstOrNull().orEmpty()
 
     private val WRAPPER_WARNINGS = listOf(
         "no video formats found",

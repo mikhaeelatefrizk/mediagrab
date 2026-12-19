@@ -42,8 +42,11 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Delete
@@ -236,6 +239,7 @@ private fun HomeScreen() {
     var url by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var expandedPlaylists by remember { mutableStateOf(setOf<String>()) }
 
     // Downloads run in a foreground service; without this permission on Android 13+ the
     // progress notification is silently suppressed. Asked once, ever; the battery prompt is
@@ -342,8 +346,27 @@ private fun HomeScreen() {
                     Text("Downloads", style = MaterialTheme.typography.titleMedium)
                     TextButton(onClick = { Downloads.clearFinished() }) { Text("Clear finished") }
                 }
+                val rows = remember(jobs, expandedPlaylists) {
+                    buildHomeRows(jobs, expandedPlaylists)
+                }
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(jobs.reversed(), key = { it.id }) { job -> JobCard(job) }
+                    items(rows, key = { it.key }) { row ->
+                        when (row) {
+                            is HomeRow.Single -> JobCard(row.job)
+                            is HomeRow.Entry -> JobCard(row.job)
+                            is HomeRow.PlaylistHeader -> PlaylistCard(
+                                jobs = row.jobs,
+                                expanded = row.playlistId in expandedPlaylists,
+                                onToggle = {
+                                    expandedPlaylists = if (row.playlistId in expandedPlaylists) {
+                                        expandedPlaylists - row.playlistId
+                                    } else {
+                                        expandedPlaylists + row.playlistId
+                                    }
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -369,6 +392,201 @@ private fun EmptyState() {
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+private sealed interface HomeRow {
+    val key: String
+
+    data class Single(val job: DownloadJob) : HomeRow {
+        override val key: String get() = job.id
+    }
+
+    data class PlaylistHeader(val playlistId: String, val jobs: List<DownloadJob>) : HomeRow {
+        override val key: String get() = "playlist:$playlistId"
+    }
+
+    data class Entry(val job: DownloadJob) : HomeRow {
+        override val key: String get() = job.id
+    }
+}
+
+/**
+ * Flattens the job list into home-screen rows: single jobs stay as cards, playlist entries
+ * collapse under one [HomeRow.PlaylistHeader] until the user expands that playlist. Keeping
+ * expanded entries as top-level rows (instead of nesting a Column inside one item) keeps a
+ * 500-item playlist lazily rendered.
+ */
+private fun buildHomeRows(jobs: List<DownloadJob>, expanded: Set<String>): List<HomeRow> {
+    val ordered = jobs.asReversed()
+    val groups = ordered.filter { it.playlistId != null }.groupBy { it.playlistId!! }
+    val seen = mutableSetOf<String>()
+    val rows = ArrayList<HomeRow>(ordered.size)
+    for (job in ordered) {
+        val playlistId = job.playlistId
+        if (playlistId == null) {
+            rows += HomeRow.Single(job)
+            continue
+        }
+        if (!seen.add(playlistId)) continue
+        val groupJobs = groups[playlistId].orEmpty().sortedBy { it.playlistIndex }
+        rows += HomeRow.PlaylistHeader(playlistId, groupJobs)
+        if (playlistId in expanded) groupJobs.forEach { rows += HomeRow.Entry(it) }
+    }
+    return rows
+}
+
+@Composable
+private fun PlaylistCard(
+    jobs: List<DownloadJob>,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val context = LocalContext.current
+    val playlistId = jobs.firstOrNull()?.playlistId ?: return
+    val title = jobs.firstOrNull()?.playlistTitle ?: "Playlist"
+    val total = jobs.size
+    val completed = jobs.count { it.status == JobStatus.COMPLETED }
+    val failed = jobs.count { it.status == JobStatus.FAILED }
+    val cancelled = jobs.count { it.status == JobStatus.CANCELLED }
+    val active = jobs.filter { it.isActive }
+    val lead = active.firstOrNull()
+    val savedUris = jobs.flatMap { it.outputUris }
+    val allTerminal = active.isEmpty()
+    val allFailed = allTerminal && completed == 0 && failed > 0
+    val overall = (jobs.sumOf { job ->
+        when {
+            job.status == JobStatus.COMPLETED -> 100.0
+            job.isActive -> job.progress.toDouble()
+            else -> 0.0
+        }
+    } / total).toFloat()
+    val firstError = jobs.firstOrNull { it.status == JobStatus.FAILED }?.error
+    val thumb = jobs.firstNotNullOfOrNull { it.thumbnail }
+
+    val secondary = if (allTerminal) {
+        buildList {
+            add("$completed of $total saved")
+            if (failed > 0) add("$failed failed")
+            if (cancelled > 0) add("$cancelled cancelled")
+        }.joinToString(" · ")
+    } else if (lead != null) {
+        val index = lead.playlistIndex.coerceAtLeast(1)
+        "$completed of $total saved · item $index: ${lead.statusLine}"
+    } else {
+        "$completed of $total saved"
+    }
+    val textColor = if (allFailed) MaterialTheme.colorScheme.onErrorContainer
+    else MaterialTheme.colorScheme.onSurfaceVariant
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = if (allFailed) MaterialTheme.colorScheme.errorContainer
+            else MaterialTheme.colorScheme.surfaceVariant
+        ),
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                thumb?.let { url ->
+                    AsyncImage(
+                        model = url,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(width = 64.dp, height = 44.dp)
+                            .clip(RoundedCornerShape(8.dp)),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                }
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.PlaylistPlay,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "Playlist · $total items",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        secondary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = textColor,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (allTerminal && failed > 0 && firstError != null) {
+                        Text(
+                            firstError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                // Same left-to-right safety rule as JobCard: destructive Remove sits to the
+                // left of Retry, so a spot that was Cancel a moment ago never turns into
+                // "remove the whole playlist" under a second tap.
+                IconButton(onClick = onToggle) {
+                    Icon(
+                        if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                        contentDescription = if (expanded) "Hide items" else "Show items",
+                    )
+                }
+                if (!allTerminal) {
+                    IconButton(onClick = { Downloads.cancelPlaylist(playlistId) }) {
+                        Icon(Icons.Filled.Close, contentDescription = "Cancel playlist")
+                    }
+                } else {
+                    IconButton(onClick = { Downloads.removePlaylist(playlistId) }) {
+                        Icon(Icons.Outlined.Delete, contentDescription = "Remove playlist")
+                    }
+                }
+                if (failed + cancelled > 0) {
+                    IconButton(onClick = { Downloads.retryFailedPlaylist(context, playlistId) }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Retry failed items")
+                    }
+                }
+            }
+
+            if (!allTerminal) {
+                Spacer(Modifier.height(8.dp))
+                if (overall > 0f) {
+                    LinearProgressIndicator(
+                        progress = { overall / 100f },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+
+            if (completed > 0 && savedUris.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Row {
+                    TextButton(onClick = { openMedia(context, savedUris.first()) }) { Text("Open") }
+                    TextButton(onClick = { shareMedia(context, savedUris) }) { Text("Share all") }
+                }
+            }
+        }
     }
 }
 
@@ -777,6 +995,47 @@ private suspend fun probeAndEnqueue(context: Context, url: String, mode: MediaMo
 
     if (info == null && Failures.isHardWall(error)) {
         Toast.makeText(context, Failures.userMessage(FailureKind.PERMANENT, error), Toast.LENGTH_LONG).show()
+        return
+    }
+
+    // A pure-playlist URL that could not be read must not fall through to the single-job
+    // path: yt-dlp ignores --no-playlist on those URLs and would expand the whole list in
+    // one job, losing per-entry ordering, retries and failure isolation. Surface the probe
+    // failure instead (transient errors leave the link intact for another try).
+    if (info == null && Urls.looksLikePurePlaylist(url)) {
+        Toast.makeText(
+            context,
+            "Couldn't read this playlist. Check your connection and try again.",
+            Toast.LENGTH_LONG,
+        ).show()
+        return
+    }
+
+    // A pasted playlist link expands to its full entry list and downloads in the chosen mode.
+    if (info != null && info.isPlaylist && !info.isPhotoOnly && info.playlistEntries.isNotEmpty()) {
+        val base = DownloadSpec(
+            url = url,
+            mode = mode,
+            videoProfile = Settings.videoProfile.value,
+            maxHeight = Settings.maxHeightOrNull(),
+            audioFormat = Settings.audioFormat.value,
+            embedSubtitles = Settings.embedSubtitles.value,
+        )
+        val total = info.playlistEntries.size
+        val added = Downloads.enqueuePlaylist(
+            context = context,
+            baseSpec = base,
+            playlistTitle = info.title,
+            thumbnail = info.thumbnail,
+            entries = info.playlistEntries,
+        )
+        val skipped = total - added
+        val message = when {
+            added > 0 && skipped > 0 -> "Downloading playlist ($added new, $skipped already queued)..."
+            added > 0 -> "Downloading playlist ($added items)..."
+            else -> "Those playlist items are already in the queue"
+        }
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
         return
     }
 

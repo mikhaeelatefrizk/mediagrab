@@ -2,6 +2,18 @@ package com.mikhaeel.mediagrab.engine
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
+
+/** One entry of a playlist, as reported by a flat (`--flat-playlist`) probe. */
+data class PlaylistEntry(
+    val url: String,
+    val title: String,
+    val durationSeconds: Double? = null,
+    val thumbnail: String? = null,
+    val uploader: String? = null,
+    /** True when the extractor gave no title and [title] is the "Item N" placeholder. */
+    val titleIsFallback: Boolean = false,
+)
 
 /**
  * What a metadata probe told us about a link.
@@ -21,15 +33,19 @@ data class MediaInfo(
     /** Direct image URLs, for posts that are pictures rather than video. */
     val imageUrls: List<String>,
     val availableHeights: List<Int>,
+    /** True when the link resolved to a playlist/collection rather than a single item. */
+    val isPlaylist: Boolean = false,
+    /** The entries of a playlist, in playlist order. Empty for single items. */
+    val playlistEntries: List<PlaylistEntry> = emptyList(),
 ) {
     val bestHeight: Int? get() = availableHeights.maxOrNull()
 
     val durationLabel: String?
-        get() = durationSeconds?.takeIf { it > 0 }?.let { total ->
-            val s = total.toInt()
-            if (s >= 3600) "%d:%02d:%02d".format(s / 3600, (s % 3600) / 60, s % 60)
-            else "%d:%02d".format(s / 60, s % 60)
-        }
+        get() = formatDuration(durationSeconds)
+
+    /** Total running time of the playlist, when the site reported per-entry durations. */
+    val playlistDurationLabel: String?
+        get() = formatDuration(playlistEntries.sumOf { it.durationSeconds ?: 0.0 })
 
     /** No playable stream of any kind was reported. */
     val hasNoMedia: Boolean get() = !hasVideoStream && !hasAudioStream
@@ -58,6 +74,16 @@ data class MediaInfo(
             "facebook", "twitter", "reddit", "tumblr", "pinterest", "threads",
         )
 
+        fun formatDuration(seconds: Double?): String? {
+            val total = seconds?.takeIf { it > 0 }?.toLong() ?: return null
+            // Locale.ROOT keeps digits ASCII on Arabic/Persian/Hindi locales.
+            return if (total >= 3600) {
+                String.format(Locale.ROOT, "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+            } else {
+                String.format(Locale.ROOT, "%d:%02d", total / 60, total % 60)
+            }
+        }
+
         /**
          * `optString` returns the literal text "null" for a JSON null - Android's org.json
          * coerces `JSONObject.NULL` with `String.valueOf`. Codec fields are null for many
@@ -66,6 +92,12 @@ data class MediaInfo(
         fun JSONObject.optStringOrNull(key: String): String? {
             if (!has(key) || isNull(key)) return null
             return optString(key).takeIf { it.isNotBlank() && it != "null" }
+        }
+
+        private fun JSONObject.optDurationOrNull(key: String): Double? {
+            if (!has(key) || isNull(key)) return null
+            val value = optDouble(key, Double.NaN)
+            return value.takeIf { !it.isNaN() && it > 0 }
         }
 
         /**
@@ -88,19 +120,65 @@ data class MediaInfo(
             return best?.optStringOrNull("url")
         }
 
+        /**
+         * The URL to hand back to yt-dlp for one flat-playlist entry.
+         *
+         * Most extractors put a full URL in `url` (YouTube does). Some older extractors only
+         * fill `webpage_url`, and a few emit a bare id alongside `ie_key` - for YouTube we
+         * can rebuild the canonical watch URL from that.
+         */
+        private fun playlistEntryUrl(entry: JSONObject): String? {
+            val direct = sequenceOf("url", "webpage_url")
+                .mapNotNull { entry.optStringOrNull(it) }
+                .firstOrNull { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            if (direct != null) return direct
+            val id = entry.optStringOrNull("id") ?: return null
+            val ie = (entry.optStringOrNull("ie_key") ?: entry.optStringOrNull("extractor_key") ?: "").lowercase()
+            return if (ie.contains("youtube")) "https://www.youtube.com/watch?v=$id" else null
+        }
+
         fun parse(json: String): MediaInfo {
             val root = JSONObject(json)
             val type = root.optString("_type", "video")
-            val isPlaylist = type == "playlist" || type == "multi_video"
+            val isPlaylistType = type == "playlist" || type == "multi_video"
 
             // For a playlist the top-level object has no formats; represent the container
             // itself and let the caller decide whether to expand entries.
             val entries: JSONArray? = root.optJSONArray("entries")
-            val primary = if (isPlaylist && (entries?.length() ?: 0) > 0) {
+            val primary = if (isPlaylistType && (entries?.length() ?: 0) > 0) {
                 entries!!.optJSONObject(0) ?: root
             } else {
                 root
             }
+
+            val playlistEntries = if (isPlaylistType && entries != null) {
+                buildList {
+                    for (i in 0 until entries.length()) {
+                        val e = entries.optJSONObject(i) ?: continue
+                        val url = playlistEntryUrl(e) ?: continue
+                        val entryTitle = e.optStringOrNull("title")
+                        add(
+                            PlaylistEntry(
+                                url = url,
+                                title = entryTitle ?: "Item ${i + 1}",
+                                durationSeconds = e.optDurationOrNull("duration"),
+                                thumbnail = bestThumbnail(e),
+                                uploader = e.optStringOrNull("uploader") ?: e.optStringOrNull("channel"),
+                                titleIsFallback = entryTitle == null,
+                            )
+                        )
+                    }
+                }
+            } else {
+                emptyList()
+            }
+
+            val extractorKey = root.optStringOrNull("extractor_key")
+                ?: root.optStringOrNull("extractor")
+                ?: primary.optStringOrNull("extractor_key")
+                ?: primary.optStringOrNull("extractor")
+                ?: "generic"
+            val imageHost = extractorKey.lowercase() in IMAGE_HOST_EXTRACTORS
 
             var hasVideo = false
             var hasAudio = false
@@ -149,21 +227,33 @@ data class MediaInfo(
 
                 // An image post carries no formats at all; yt-dlp puts the real full-size
                 // picture in `thumbnails` (from Instagram's image_versions2 / display_url).
-                if (!nodeHasMedia) bestThumbnail(node)?.let(images::add)
+                // Only image hosts get this treatment: on YouTube etc. a node with no
+                // formats is a broken/deleted video, and its placeholder thumbnail must not
+                // turn into a "save photo" offer (or 182 fake photos for a flat playlist).
+                if (!nodeHasMedia && imageHost) bestThumbnail(node)?.let(images::add)
             }
+
+            val thumbnail = root.optStringOrNull("thumbnail")
+                ?: bestThumbnail(root)
+                ?: playlistEntries.firstOrNull()?.thumbnail
+                ?: primary.optStringOrNull("thumbnail")
+                ?: bestThumbnail(primary)
 
             return MediaInfo(
                 title = root.optStringOrNull("title") ?: primary.optStringOrNull("title") ?: "media",
-                extractorKey = primary.optStringOrNull("extractor_key")
-                    ?: primary.optStringOrNull("extractor")
-                    ?: "generic",
-                thumbnail = primary.optStringOrNull("thumbnail"),
-                durationSeconds = primary.optDouble("duration").takeIf { !it.isNaN() && it > 0 },
-                uploader = primary.optStringOrNull("uploader") ?: primary.optStringOrNull("channel"),
+                extractorKey = extractorKey,
+                thumbnail = thumbnail,
+                durationSeconds = primary.optDurationOrNull("duration"),
+                uploader = root.optStringOrNull("uploader")
+                    ?: root.optStringOrNull("channel")
+                    ?: primary.optStringOrNull("uploader")
+                    ?: primary.optStringOrNull("channel"),
                 hasVideoStream = hasVideo,
                 hasAudioStream = hasAudio,
                 imageUrls = images.distinct(),
                 availableHeights = heights.sortedDescending(),
+                isPlaylist = isPlaylistType,
+                playlistEntries = playlistEntries,
             )
         }
     }

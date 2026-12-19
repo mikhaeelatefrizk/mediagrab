@@ -46,6 +46,10 @@ data class DownloadSpec(
     val embedSubtitles: Boolean = true,
     /** Best height the metadata probe saw, used to detect a silent quality downgrade. */
     val expectedHeight: Int? = null,
+    /** 1-based position in a playlist, used to keep saved files in playlist order. */
+    val playlistIndex: Int? = null,
+    /** Total entries in the playlist, used to size the numeric filename prefix. */
+    val playlistSize: Int? = null,
 ) {
 
     /**
