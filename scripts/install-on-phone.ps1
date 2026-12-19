@@ -138,7 +138,20 @@ try {
         New-Item -ItemType Directory -Force -Path $tmp | Out-Null
         try {
             $apk = Join-Path $tmp $manifest.apk
-            Invoke-WebRequest -Uri $apkAsset.browser_download_url -Headers $headers -OutFile $apk
+            # curl.exe is much faster than Invoke-WebRequest for a ~100 MB release asset and
+            # retries flaky GitHub/CDN connections.
+            $curl = (Get-Command curl.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+            if ($curl) {
+                & $curl --fail --location --silent --show-error --retry 5 --retry-delay 2 `
+                    --retry-all-errors --connect-timeout 20 -A 'MediaGrab-Installer' `
+                    -o $apk $apkAsset.browser_download_url 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path $apk)) {
+                    Write-Output 'RESULT=DOWNLOAD_FAILED'
+                    exit 1
+                }
+            } else {
+                Invoke-WebRequest -Uri $apkAsset.browser_download_url -Headers $headers -OutFile $apk
+            }
             $sha = (Get-FileHash $apk -Algorithm SHA256).Hash.ToLower()
             $size = (Get-Item $apk).Length
             if ($sha -ne ([string]$manifest.sha256).ToLower() -or ($manifest.size -and $size -ne [int64]$manifest.size)) {

@@ -85,9 +85,17 @@ if (-not $run) { throw "No GitHub Actions run found for $sha within 3 minutes." 
 
 Write-Host "==> Watching run $($run.databaseId) (up to $TimeoutMinutes minutes)"
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
+$view = $null
 while ($true) {
-    $view = gh run view $run.databaseId -R $repo --json status,conclusion | ConvertFrom-Json
-    if ($view.status -eq 'completed') { break }
+    # GitHub's API occasionally drops a connection; treat a failed poll as "not done yet"
+    # instead of aborting the wait or mistaking a null response for a finished run.
+    try {
+        $out = gh run view $run.databaseId -R $repo --json status,conclusion 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) { $view = $out | ConvertFrom-Json }
+    } catch {
+        $view = $null
+    }
+    if ($view -and $view.status -eq 'completed') { break }
     if ($sw.Elapsed.TotalMinutes -gt $TimeoutMinutes) { throw "Timed out waiting for run $($run.databaseId)." }
     Start-Sleep -Seconds 15
 }
