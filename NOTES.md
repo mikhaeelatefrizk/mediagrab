@@ -260,8 +260,9 @@
     files while keeping the current `.part`; verifies APK before renaming and retries rename
     after deleting a bad target.
   - UpdateWorker retries transient network failures (IOException plus typed HTTP 408/429/5xx
-    `TransientUpdateException` from API/manifest/APK downloads; rate limit 403 included) up to
-    3 attempts with 5 min linear backoff, and keeps permanent failures on the 15 min cadence.
+    `TransientUpdateException` from API/manifest/APK downloads; primary + secondary rate-limit
+    403 included) with an initial attempt plus up to 3 retries (4 total) and 5 min linear
+    backoff; permanent failures stay on the 15 min cadence.
   - Immediate checks when internet returns while the process is alive (MediaGrabApp collects
     Connectivity.online transitions -> UpdateWorker.checkNowIfDue) and on MainActivity
     onResume; schedule()/launch/foreground all share the 5 min throttle. Restoring a pending

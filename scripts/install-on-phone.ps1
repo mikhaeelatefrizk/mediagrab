@@ -41,11 +41,19 @@ if (-not (Test-Path $AdbPath)) {
 
 $adb = $AdbPath
 $services = @(& $adb mdns services 2>$null)
-$serviceLine = $services | Where-Object { $_ -match [regex]::Escape($MdnsPrefix) } | Select-Object -First 1
-if (-not $serviceLine) {
+# Prefix match anchored at the start of the service line (case-sensitive ordinal), so only
+# the S25 instance named by the caller is ever targeted.
+$serviceLines = @($services | Where-Object {
+    $_.TrimStart().StartsWith($MdnsPrefix, [StringComparison]::Ordinal)
+})
+if ($serviceLines.Count -eq 0) {
     Write-Output 'RESULT=NOT_FOUND'
     exit 0
 }
+$endpoints = @($serviceLines | ForEach-Object {
+    $m = [regex]::Match($_, '(\d{1,3}(?:\.\d{1,3}){3}:\d+)')
+    if ($m.Success) { $m.Groups[1].Value }
+} | Select-Object -Unique)
 
 $serial = $null
 $connectedByUs = $false
@@ -84,14 +92,19 @@ try {
     if ($existing.Count -eq 1) {
         $serial = $existing[0].Serial
     } else {
-        $endpoint = [regex]::Match($serviceLine, '(\d{1,3}(?:\.\d{1,3}){3}:\d+)')
-        if (-not $endpoint.Success) {
+        if ($endpoints.Count -eq 0) {
             Write-Output 'RESULT=NO_ENDPOINT'
             exit 0
         }
-        $addr = $endpoint.Groups[1].Value
-        & $adb connect $addr 2>$null | Out-Null
-        $connectedByUs = $true
+        if ($endpoints.Count -gt 1) {
+            Write-Output "RESULT=AMBIGUOUS_ENDPOINTS:$($endpoints.Count)"
+            exit 0
+        }
+        $addr = $endpoints[0]
+        $connectOut = ((& $adb connect $addr 2>&1) | Out-String)
+        if ($connectOut -notmatch 'already connected') {
+            $connectedByUs = $true
+        }
         $serial = $addr
         Start-Sleep -Seconds 2
         $connected = @(Get-ReadyDevices | Where-Object { $_.Serial -eq $addr })
@@ -120,7 +133,19 @@ try {
         Write-Output 'RESULT=RELEASE_INCOMPLETE'
         exit 0
     }
-    $manifest = Invoke-RestMethod -Uri $manifestAsset.browser_download_url -Headers $headers
+    # Parse the manifest body explicitly: GitHub serves the asset as
+    # application/octet-stream, so the body can arrive as raw bytes rather than JSON.
+    $manifestResp = Invoke-WebRequest -Uri $manifestAsset.browser_download_url -Headers $headers
+    $manifestText = if ($manifestResp.Content -is [byte[]]) {
+        [Text.Encoding]::UTF8.GetString($manifestResp.Content)
+    } else {
+        [string]$manifestResp.Content
+    }
+    $manifest = $manifestText | ConvertFrom-Json
+    if (-not $manifest.apk -or -not $manifest.sha256) {
+        Write-Output 'RESULT=MANIFEST_INVALID'
+        exit 1
+    }
     $apkAsset = $release.assets | Where-Object { $_.name -eq $manifest.apk } | Select-Object -First 1
     if (-not $apkAsset) {
         Write-Output 'RESULT=RELEASE_INCOMPLETE'
@@ -142,9 +167,11 @@ try {
             # retries flaky GitHub/CDN connections.
             $curl = (Get-Command curl.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
             if ($curl) {
-                & $curl --fail --location --silent --show-error --retry 5 --retry-delay 2 `
-                    --retry-all-errors --connect-timeout 20 -A 'MediaGrab-Installer' `
-                    -o $apk $apkAsset.browser_download_url 2>&1 | Out-Null
+                # -4 avoids the slow/hanging IPv6 route to the GitHub CDN; speed-time makes a
+                # stalled transfer fail over to curl's retry instead of hanging forever.
+                & $curl -4 --fail --location --silent --show-error --retry 5 --retry-delay 2 `
+                    --retry-all-errors --connect-timeout 20 --speed-limit 2048 --speed-time 45 `
+                    -A 'MediaGrab-Installer' -o $apk $apkAsset.browser_download_url 2>&1 | Out-Null
                 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $apk)) {
                     Write-Output 'RESULT=DOWNLOAD_FAILED'
                     exit 1
@@ -181,7 +208,10 @@ try {
     foreach ($step in $steps) {
         $argList = @('-s', $serial) + $step.Args
         $stepOut = ((& $adb @argList 2>&1) | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) {
+        $stepExit = $LASTEXITCODE
+        # Some adb shell commands print an error message and still exit 0, so check both.
+        $stepBad = $stepOut -match '(?i)\b(error|exception|unknown|denied|not found|usage)\b'
+        if ($stepExit -ne 0 -or $stepBad) {
             Write-Output ("RESULT=GRANT_FAILED:" + $step.Name + ":" + ($stepOut -replace '\s+', ' '))
             exit 1
         }

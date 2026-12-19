@@ -166,6 +166,9 @@ object AppUpdater {
                 if (existing.isFile && fileSha256(existing) == expectedSha) {
                     // Already downloaded and intact: just re-announce it.
                     Settings.setPendingUpdate(versionCode, versionName, existing.absolutePath)
+                    clearStaleDownloads(app, keepCodes = setOf(versionCode))
+                    Settings.promptedUpdateCode = 0L
+                    Settings.permissionPromptedCode = 0L
                     _state.value = UpdateState.ReadyToInstall(versionName, versionCode)
                     return@withContext Result.success(_state.value)
                 }
@@ -207,7 +210,7 @@ object AppUpdater {
                     }
                     response.use { resp ->
                         if (!resp.isSuccessful) {
-                            if (isTransientHttpCode(resp.code)) {
+                            if (isTransientHttpCode(resp.code) || isRateLimited(resp)) {
                                 throw TransientUpdateException(
                                     "Download failed (HTTP ${resp.code}); will retry"
                                 )
@@ -461,6 +464,16 @@ object AppUpdater {
         return this
     }
 
+    /**
+     * GitHub's primary limit sends 403 with X-RateLimit-Remaining: 0, secondary limits send
+     * 403 with Retry-After. Both clear up on their own, so they are worth a quick retry.
+     */
+    private fun isRateLimited(response: Response): Boolean =
+        response.code == 403 && (
+            response.header("X-RateLimit-Remaining") == "0" ||
+                !response.header("Retry-After").isNullOrBlank()
+            )
+
     private fun apiGetJson(url: String): JSONObject {
         val request = Request.Builder()
             .url(url)
@@ -473,7 +486,7 @@ object AppUpdater {
             when {
                 response.code == 401 ->
                     error("GitHub rejected the update token (remove or fix UPDATE_TOKEN)")
-                response.code == 403 && response.header("X-RateLimit-Remaining") == "0" ->
+                isRateLimited(response) ->
                     throw TransientUpdateException("GitHub rate limit reached; will retry")
                 response.code == 403 ->
                     error("GitHub refused access to the release feed")
@@ -508,7 +521,7 @@ object AppUpdater {
             .build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                if (isTransientHttpCode(response.code)) {
+                if (isTransientHttpCode(response.code) || isRateLimited(response)) {
                     throw TransientUpdateException(
                         "Could not read the release manifest (HTTP ${response.code}); will retry"
                     )

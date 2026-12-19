@@ -18,11 +18,16 @@ $ErrorActionPreference = 'Stop'
 $repo = 'mikhaeelatefrizk/mediagrab'
 
 if ($Message.Trim().Length -lt 5) { throw 'Commit message is too short.' }
+if ($Message -match '\[skip ci\]') {
+    throw 'ship.ps1 requires a release; commits marked [skip ci] must be pushed manually.'
+}
 
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
-$branch = (git rev-parse --abbrev-ref HEAD).Trim()
-if ($LASTEXITCODE -ne 0) { throw 'git rev-parse failed (is this a git repo?).' }
+$branchRaw = git rev-parse --abbrev-ref HEAD
+$branchExit = $LASTEXITCODE
+if ($branchExit -ne 0) { throw 'git rev-parse failed (is this a git repo?).' }
+$branch = "$branchRaw".Trim()
 if ($branch -ne 'main') {
     throw "Refusing to ship from branch '$branch'; switch to main first (nothing was committed or pushed)."
 }
@@ -58,8 +63,10 @@ if ($hasChanges) {
 } else {
     git fetch origin main | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'git fetch failed.' }
-    $ahead = (git rev-list --count origin/main..HEAD).Trim()
-    if ($LASTEXITCODE -ne 0) { throw 'git rev-list failed.' }
+    $aheadRaw = git rev-list --count origin/main..HEAD
+    $aheadExit = $LASTEXITCODE
+    if ($aheadExit -ne 0) { throw 'git rev-list failed.' }
+    $ahead = "$aheadRaw".Trim()
     if ([int]$ahead -eq 0) {
         Write-Host '==> Nothing to ship: no changes and main is not ahead of origin/main.'
         exit 0
@@ -71,8 +78,10 @@ Write-Host '==> Pushing main'
 git push origin main
 if ($LASTEXITCODE -ne 0) { throw 'git push failed.' }
 
-$sha = (git rev-parse HEAD).Trim()
-if ($LASTEXITCODE -ne 0) { throw 'git rev-parse failed.' }
+$shaRaw = git rev-parse HEAD
+$shaExit = $LASTEXITCODE
+if ($shaExit -ne 0) { throw 'git rev-parse failed.' }
+$sha = "$shaRaw".Trim()
 Write-Host "==> Waiting for GitHub Actions run for $sha"
 $run = $null
 $deadline = (Get-Date).AddMinutes(3)
@@ -89,6 +98,7 @@ $view = $null
 while ($true) {
     # GitHub's API occasionally drops a connection; treat a failed poll as "not done yet"
     # instead of aborting the wait or mistaking a null response for a finished run.
+    $view = $null
     try {
         $out = gh run view $run.databaseId -R $repo --json status,conclusion 2>$null
         if ($LASTEXITCODE -eq 0 -and $out) { $view = $out | ConvertFrom-Json }
