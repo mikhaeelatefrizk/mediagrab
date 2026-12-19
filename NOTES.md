@@ -1,7 +1,8 @@
-# NOTES — MediaGrab (private GitHub repo + self-update)
+# NOTES — MediaGrab (public GitHub repo + self-update)
 
 ## Decisions
-- Private repo: `mikhaeelatefrizk/mediagrab` (main branch).
+- Repo: `mikhaeelatefrizk/mediagrab` (main branch). Private through v1.0.6; made **public**
+  on 2026-12-19 so the updater needs no token.
 - CI: GitHub Actions (`.github/workflows/release.yml`) on every push to `main` (and manual
   dispatch; commits with `[skip ci]` in the message are skipped) builds + lints, signs with the
   existing release key (kept in repo secrets), bumps versionCode = run_number + 1
@@ -137,15 +138,16 @@
     canonicalizes YouTube link spellings; DownloadService `timedOut` guard after FGS timeout.
 
 ## Device facts (verified over adb)
-- S25: `SM-S931B` (pa1q), Android 17 / API 37, serial `RFCY80LWG7V`, bootloader green (unrooted).
-  Wireless debugging mDNS instance `adb-RFCY80LWG7V-HJmsCN._adb-tls-connect._tcp` (endpoint moved
-  to `192.168.1.201:33149` on 2026-12-19 after the phone reconnected). Keep wireless debugging on.
+- S25: `SM-S931B` (pa1q), Android 17 / API 37, bootloader green (unrooted). Wireless
+  debugging advertises via mDNS (`adb mdns services`); its port/IP change across reconnects.
+  Keep wireless debugging on. (Device serial/IP removed from the public repo docs.)
 - MediaGrab originally installed: v1.0 (code 1), byte-identical to root `MediaGrab.apk`
   (SHA-256 81126BBB...D4D), signed CN=MediaGrab cert 6abdb8da...
 - Currently installed on S25: **v1.0.5 (code 5)**, built locally 2026-12-19
   (`assembleRelease -PappVersionCode=5 -PappVersionName=1.0.5`) and installed via `adb install -r`.
-  Because it was built without UPDATE_TOKEN its updater reports "not configured" and does not
-  poll GitHub. Root `MediaGrab.apk` was not touched.
+  Because it was built before the public-repo switch (private-repo/token mode with no token)
+  its updater reports "not configured" and does not poll GitHub; install the new public-repo
+  release once via adb to bootstrap automatic updates. Root `MediaGrab.apk` was not touched.
 - Pre-existing media untouched. On-device test media was deleted through MediaStore after
   verification; `/sdcard/Movies/MediaGrab` 96 files, `/sdcard/Music/MediaGrab` 67 files,
   `/sdcard/Pictures/MediaGrab` 17 files (identical lists before and after), app work dir empty.
@@ -242,6 +244,38 @@ NOT VERIFIED end to end on device yet because no token-bearing release has been 
   aapt2 reports versionCode 6 / versionName 1.0.6, apksigner signer CN=MediaGrab digest
   6abdb8da...1124; temp verify dir removed. `gh secret list` still shows only KEYSTORE_*
   (no UPDATE_TOKEN), so this release's updater reports "not configured".
+- 2026-12-19 auto-update hardening (pending ship):
+  - AppUpdater resumable APK download: keeps `update-<code>.apk.part`, sends HTTP Range on
+    retry, restarts cleanly on 416 or when server ignores Range, verifies a complete leftover
+    before touching the network, deletes only corrupt/validation-failed parts; clears stale
+    files while keeping the current `.part`; verifies APK before renaming and retries rename
+    after deleting a bad target.
+  - UpdateWorker retries transient IOException network failures (up to 3 attempts, 5 min
+    linear backoff) and keeps permanent failures on the 15 min periodic cadence.
+  - Immediate checks when internet returns while the process is alive (MediaGrabApp collects
+    Connectivity.online transitions -> UpdateWorker.checkNowIfDue) and on MainActivity
+    onResume; schedule()/launch/foreground all share the 5 min throttle. Restoring a pending
+    update at process start resets the one-per-process install prompt so a cancelled install is
+    offered again on the next cold start. Auto-prompt marks the version only after
+    startActivity succeeds, so blocked launches retry.
+  - release.yml: new "Verify update token secret" step fails the workflow before building
+    when UPDATE_TOKEN is missing (no more tokenless, non-updating releases); CI also compiles
+    androidTest sources (compileDebugAndroidTestKotlin).
+  - New scripts/ship.ps1: one command runs tests/lint/androidTest-compile, commits, pushes,
+    waits for CI, verifies the release assets + update.json version/hash. Root AGENTS.md
+    records the always-ship rule and safety rules.
+  - README updated: token mandatory, network/foreground triggers, resumable download,
+    one-time bootstrap note, 55 tests.
+  - Decision (2026-12-19): user chose to make the GitHub repo **public** instead of adding
+    UPDATE_TOKEN. Updater treats owner/repo as the config, sends Authorization only when
+    UPDATE_TOKEN is non-blank, and reads public GitHub Releases anonymously (optional token
+    remains rate-limit-only). Workflow no longer requires/fails on UPDATE_TOKEN; keeps
+    optional env secret. Repo history checked: no keystore/APK/credentials ever committed
+    (the only matches for cookie are source/test filenames).
+  - Pending: installed phone build (v1.0.5/1.0.6) was built for private-repo/token mode and
+    reports "not configured"; one manual install of the new public-repo release is needed
+    when the S25 is back on the same network with Wireless debugging on (adb install -r),
+    after which updates are automatic.
 - NOT VERIFIED on device for v1.0.6: S25 was offline from adb throughout the pass, so the
   release build, the 15-test instrumentation suite (last on-device run passed 11 before the
   final 4 tests were added) and all new UI/feature flows (picker, folders/album metadata,

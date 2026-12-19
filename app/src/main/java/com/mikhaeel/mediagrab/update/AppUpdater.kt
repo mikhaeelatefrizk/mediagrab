@@ -20,8 +20,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.MessageDigest
@@ -37,12 +39,13 @@ sealed interface UpdateState {
     /** A PackageInstaller session is being prepared/handed to the system installer. */
     data object Installing : UpdateState
     data class Failed(val message: String) : UpdateState
-    /** This build has no GitHub token baked in, so the private release feed cannot be read. */
+    /** The release feed cannot be reached (e.g. missing owner/repo configuration). */
     data class Unavailable(val message: String) : UpdateState
 }
 
 /**
- * In-app updater driven by GitHub Releases of the private repo.
+ * In-app updater driven by GitHub Releases of the public repo (an optional read-only token is
+ * sent when one was baked in, e.g. for higher rate limits or a private fork).
  *
  * A push to `main` makes GitHub Actions build and sign a new APK, bump the versionCode, and
  * attach `update.json` plus the APK to a release. This object polls `releases/latest`, compares
@@ -80,14 +83,22 @@ object AppUpdater {
     private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val state: StateFlow<UpdateState> = _state.asStateFlow()
 
-    /** Whether this build can reach the private release feed at all. */
-    val isConfigured: Boolean get() = BuildConfig.UPDATE_TOKEN.isNotBlank()
+    /**
+     * Whether this build knows which repo to poll. The repo is public, so GitHub Releases are
+     * readable without a token; UPDATE_TOKEN is optional and only raises API rate limits.
+     */
+    val isConfigured: Boolean
+        get() = BuildConfig.UPDATE_OWNER.isNotBlank() && BuildConfig.UPDATE_REPO.isNotBlank()
 
     /**
      * Called at process start: if a previous run downloaded and verified an update, put the
      * state back so the UI and install path can pick it up without downloading it again.
      */
     fun restorePending(context: Context) {
+        val current = _state.value
+        if (current is UpdateState.Checking || current is UpdateState.Downloading ||
+            current is UpdateState.Installing
+        ) return
         val code = Settings.pendingUpdateCode
         val path = Settings.pendingUpdatePath
         val name = Settings.pendingUpdateName
@@ -100,6 +111,9 @@ object AppUpdater {
         }
         if (path != null && name != null && File(path).let { it.isFile && it.length() > 0 }) {
             _state.value = UpdateState.ReadyToInstall(name, code)
+            // A new process gets one fresh auto-prompt attempt for a pending version, so an
+            // earlier cancelled install is offered again on the next cold start.
+            if (Settings.promptedUpdateCode == code) Settings.promptedUpdateCode = 0L
         } else {
             clearPending(context)
         }
@@ -123,7 +137,6 @@ object AppUpdater {
             return@withContext Result.success(_state.value)
         }
 
-        var partToClean: File? = null
         try {
             val previous = _state.value
             _state.value = UpdateState.Checking
@@ -160,57 +173,90 @@ object AppUpdater {
                 val dir = File(app.filesDir, UPDATES_DIR).apply { mkdirs() }
                 clearStaleDownloads(app, keepCode = versionCode)
                 val part = File(dir, "update-$versionCode.apk.part")
-                partToClean = part
-                part.delete()
                 val expectedSize = manifest.optLong("size", -1L)
 
-                val request = Request.Builder()
-                    .url(apkAsset.getString("url"))
-                    .header("Authorization", "Bearer ${BuildConfig.UPDATE_TOKEN}")
-                    .header("Accept", "application/octet-stream")
-                    .header("User-Agent", USER_AGENT)
-                    .build()
-                val digest = MessageDigest.getInstance("SHA-256")
-                client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) error("Download failed (HTTP ${response.code})")
-                    val body = response.body
-                    val total = body.contentLength().takeIf { it > 0 } ?: expectedSize
-                    var downloaded = 0L
-                    var lastPercent = Int.MIN_VALUE
-                    part.outputStream().use { out ->
-                        body.byteStream().use { input ->
-                            val buffer = ByteArray(BUFFER_SIZE)
-                            while (true) {
-                                // Stop promptly if WorkManager cancels this worker.
-                                currentCoroutineContext().ensureActive()
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                out.write(buffer, 0, read)
-                                digest.update(buffer, 0, read)
-                                downloaded += read
-                                val percent = if (total > 0) ((downloaded * 100) / total).toInt() else -1
-                                if (percent != lastPercent) {
-                                    lastPercent = percent
-                                    _state.value = UpdateState.Downloading(versionName, percent)
+                // A previous run may have finished downloading but been killed before the
+                // final rename. Verify that complete file before touching the network.
+                var complete = expectedSize > 0 && part.isFile && part.length() == expectedSize &&
+                    fileSha256(part) == expectedSha
+                if (expectedSize > 0 && part.isFile && part.length() == expectedSize && !complete) {
+                    part.delete()
+                }
+
+                if (!complete) {
+                    val apkUrl = apkAsset.getString("url")
+                    var offset = if (part.isFile) part.length() else 0L
+                    if (expectedSize > 0 && offset > expectedSize) {
+                        part.delete()
+                        offset = 0L
+                    }
+                    var response = requestApk(apkUrl, offset)
+                    if (response.code == 416 && offset > 0) {
+                        // The server rejected our resume offset (or the asset changed):
+                        // start over from zero.
+                        response.close()
+                        part.delete()
+                        offset = 0L
+                        response = requestApk(apkUrl, 0L)
+                    }
+                    response.use { resp ->
+                        if (!resp.isSuccessful) error("Download failed (HTTP ${resp.code})")
+                        val append = offset > 0 && resp.code == 206
+                        if (!append && offset > 0) {
+                            // The server ignored Range and sent the whole file; start clean.
+                            part.delete()
+                            offset = 0L
+                        }
+                        val body = resp.body
+                        val total = expectedSize.takeIf { it > 0 }
+                            ?: (body.contentLength().takeIf { it > 0 }?.let { it + offset } ?: -1L)
+                        var downloaded = offset
+                        var lastPercent = Int.MIN_VALUE
+                        FileOutputStream(part, append).use { out ->
+                            body.byteStream().use { input ->
+                                val buffer = ByteArray(BUFFER_SIZE)
+                                while (true) {
+                                    // Stop promptly if WorkManager cancels this worker. The
+                                    // partial file is kept so the next check can resume it.
+                                    currentCoroutineContext().ensureActive()
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    out.write(buffer, 0, read)
+                                    downloaded += read
+                                    val percent = if (total > 0) ((downloaded * 100) / total).toInt() else -1
+                                    if (percent != lastPercent) {
+                                        lastPercent = percent
+                                        _state.value = UpdateState.Downloading(versionName, percent)
+                                    }
                                 }
                             }
                         }
                     }
+
+                    val actualSha = fileSha256(part)
+                    if (actualSha != expectedSha) {
+                        part.delete()
+                        error("Downloaded update failed its integrity check")
+                    }
+                    if (expectedSize > 0 && part.length() != expectedSize) {
+                        part.delete()
+                        error("Downloaded update has the wrong size")
+                    }
                 }
 
-                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                if (actualSha != expectedSha) {
-                    error("Downloaded update failed its integrity check")
+                try {
+                    verifyApk(app, part, versionCode)
+                } catch (e: Exception) {
+                    // A corrupt/wrong APK will never become valid by retrying; drop it.
+                    part.delete()
+                    throw e
                 }
-                if (expectedSize > 0 && part.length() != expectedSize) {
-                    error("Downloaded update has the wrong size")
-                }
-
-                verifyApk(app, part, versionCode)
                 if (!part.renameTo(existing)) {
-                    error("Could not finalize the downloaded update")
+                    existing.delete()
+                    if (!part.renameTo(existing)) {
+                        error("Could not finalize the downloaded update")
+                    }
                 }
-                partToClean = null
 
                 Settings.setPendingUpdate(versionCode, versionName, existing.absolutePath)
                 Settings.promptedUpdateCode = 0L
@@ -235,7 +281,6 @@ object AppUpdater {
                 Result.failure(e)
             }
         } finally {
-            partToClean?.delete()
             checkMutex.unlock()
         }
     }
@@ -243,7 +288,7 @@ object AppUpdater {
     /** Status line for the Settings sheet. */
     fun describe(state: UpdateState): String = when (state) {
         UpdateState.Idle ->
-            if (isConfigured) "Checks GitHub every 15 minutes while the phone is online."
+            if (isConfigured) "Checks GitHub every 15 minutes, when internet returns, and at app open."
             else "Update channel is not configured in this build."
         UpdateState.Checking -> "Checking GitHub for updates..."
         is UpdateState.UpToDate -> "Up to date (v${state.versionName})."
@@ -393,16 +438,22 @@ object AppUpdater {
         return UpdateState.Failed(friendlyError(error))
     }
 
+    private fun Request.Builder.authorizeIfToken(): Request.Builder {
+        val token = runCatching { BuildConfig.UPDATE_TOKEN }.getOrNull()
+        if (!token.isNullOrBlank()) header("Authorization", "Bearer $token")
+        return this
+    }
+
     private fun apiGetJson(url: String): JSONObject {
         val request = Request.Builder()
             .url(url)
-            .header("Authorization", "Bearer ${BuildConfig.UPDATE_TOKEN}")
+            .authorizeIfToken()
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", USER_AGENT)
             .build()
         client.newCall(request).execute().use { response ->
-            if (response.code == 401) error("GitHub rejected the update token")
+            if (response.code == 401) error("GitHub rejected the update token (remove or fix UPDATE_TOKEN)")
             if (response.code == 403) {
                 if (response.header("X-RateLimit-Remaining") == "0") {
                     error("GitHub rate limit reached; will retry on the next check")
@@ -410,17 +461,28 @@ object AppUpdater {
                 error("GitHub refused access to the release feed")
             }
             if (response.code == 404) {
-                error("No release found (or the update token lacks access to the repo)")
+                error("No release found for ${BuildConfig.UPDATE_OWNER}/${BuildConfig.UPDATE_REPO}")
             }
             if (!response.isSuccessful) error("GitHub returned HTTP ${response.code}")
             return JSONObject(response.body.string())
         }
     }
 
+    /** Opens the release asset download, resuming at [offset] bytes when it is non-zero. */
+    private fun requestApk(url: String, offset: Long): Response {
+        val builder = Request.Builder()
+            .url(url)
+            .authorizeIfToken()
+            .header("Accept", "application/octet-stream")
+            .header("User-Agent", USER_AGENT)
+        if (offset > 0) builder.header("Range", "bytes=$offset-")
+        return client.newCall(builder.build()).execute()
+    }
+
     private fun downloadText(asset: JSONObject): String {
         val request = Request.Builder()
             .url(asset.getString("url"))
-            .header("Authorization", "Bearer ${BuildConfig.UPDATE_TOKEN}")
+            .authorizeIfToken()
             .header("Accept", "application/octet-stream")
             .header("User-Agent", USER_AGENT)
             .build()
@@ -440,9 +502,13 @@ object AppUpdater {
 
     private fun clearStaleDownloads(context: Context, keepCode: Long) {
         val dir = File(context.filesDir, UPDATES_DIR)
-        val keep = if (keepCode > 0) "update-$keepCode.apk" else null
+        val keep = if (keepCode > 0) {
+            setOf("update-$keepCode.apk", "update-$keepCode.apk.part")
+        } else {
+            emptySet()
+        }
         dir.listFiles()?.forEach { file ->
-            if (file.name != keep) file.delete()
+            if (file.name !in keep) file.delete()
         }
     }
 

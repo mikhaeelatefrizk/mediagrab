@@ -156,7 +156,9 @@ class MainActivity : ComponentActivity() {
         // If Android's daily background limit parked the queue, opening the app is the
         // recovery path: restart the service for anything still waiting.
         Downloads.resumeIfNeeded(this)
-        // A downloaded, verified update gets the system install prompt on next app open.
+        // Check GitHub if the throttle allows, so bringing the app to the foreground picks up
+        // fresh releases; a downloaded, verified update gets the install prompt on open.
+        UpdateWorker.checkNowIfDue(this)
         maybePromptPendingInstall(this)
     }
 }
@@ -194,7 +196,6 @@ private fun maybePromptPendingInstall(context: Context) {
     if (Downloads.jobs.value.any { it.isActive }) return
     if (!context.packageManager.canRequestPackageInstalls()) {
         if (Settings.permissionPromptedCode == ready.versionCode) return
-        Settings.permissionPromptedCode = ready.versionCode
         runCatching {
             context.startActivity(
                 Intent(
@@ -202,14 +203,19 @@ private fun maybePromptPendingInstall(context: Context) {
                     "package:${context.packageName}".toUri(),
                 ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
+        }.onSuccess {
+            // Only mark as prompted once the settings page actually opened, so a blocked
+            // launch is retried on the next resume instead of silently disappearing.
+            Settings.permissionPromptedCode = ready.versionCode
         }
         return
     }
-    Settings.promptedUpdateCode = ready.versionCode
     runCatching {
         context.startActivity(
             Intent(context, UpdateInstallActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
+    }.onSuccess {
+        Settings.promptedUpdateCode = ready.versionCode
     }
 }
 

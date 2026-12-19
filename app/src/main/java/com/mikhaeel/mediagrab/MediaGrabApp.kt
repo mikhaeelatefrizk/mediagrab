@@ -15,6 +15,7 @@ import com.mikhaeel.mediagrab.update.UpdateWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
 
@@ -43,6 +44,13 @@ class MediaGrabApp : Application() {
         // periodic GitHub check is scheduled (and queue one now if the last check is stale).
         AppUpdater.restorePending(this)
         UpdateWorker.schedule(this)
+        scope.launch {
+            // The moment the phone regains internet while this process is alive, check for a
+            // fresh release instead of waiting for the next 15-minute WorkManager window.
+            Connectivity.online.drop(1).collect { online ->
+                if (online) UpdateWorker.checkNowIfDue(this@MediaGrabApp)
+            }
+        }
 
         scope.launch {
             // Only genuinely orphaned scratch directories are reclaimed here.

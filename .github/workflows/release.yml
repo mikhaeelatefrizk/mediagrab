@@ -76,13 +76,14 @@ jobs:
 
       - name: Test, build and lint release APK
         env:
+          # The repo is public, so updates work without a token. The secret stays optional:
+          # if it is ever set, it is baked in and raises the phone's GitHub API rate limit.
           UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
         run: |
           set -euo pipefail
-          # Without the UPDATE_TOKEN secret the build still succeeds, but its in-app updater
-          # reports "not configured" until a later release is built with the secret set.
           chmod +x gradlew
-          ./gradlew --no-daemon --no-build-cache testReleaseUnitTest assembleRelease lintRelease \
+          ./gradlew --no-daemon --no-build-cache testReleaseUnitTest lintRelease \
+            compileDebugAndroidTestKotlin assembleRelease \
             -PappVersionCode=${{ steps.version.outputs.code }} \
             -PappVersionName=${{ steps.version.outputs.name }}
 

@@ -14,33 +14,48 @@ so it works anywhere without a PC.
 
 ## Releases and automatic phone updates
 
-The source lives in a **private GitHub repo** (`mikhaeelatefrizk/mediagrab`). You never need
+The source lives in a **public GitHub repo** (`mikhaeelatefrizk/mediagrab`). You never need
 to touch the phone or this PC to ship a change:
 
-1. Edit the code and push to `main` (on GitHub or from this machine).
-2. GitHub Actions (`.github/workflows/release.yml`) builds, lints and signs the release APK
-   with the same release key, bumps `versionCode`, and publishes a GitHub Release containing
-   the APK and an `update.json` manifest (version, SHA-256, size).
+1. Edit the code and push to `main` (on GitHub or from this machine; or run
+   `pwsh -File scripts\ship.ps1 -Message "..."`, which tests, commits, pushes, waits for CI and
+   verifies the release).
+2. GitHub Actions (`.github/workflows/release.yml`) tests, lints, compiles the on-device tests,
+   builds and signs the release APK with the same release key, bumps `versionCode`, and
+   publishes a GitHub Release containing the APK and an `update.json` manifest (version,
+   SHA-256, size).
 3. While the phone is online, MediaGrab's background worker checks the latest release every
-   15 minutes (and once when the app opens). When a newer version exists it downloads the
-   APK, verifies the SHA-256 from the manifest, verifies the package name, `versionCode`
-   and that the APK is signed with the **exact same certificate** as the installed app, and
-   then offers it to Android's own installer. Android shows its standard install confirmation
-   sheet (no root needed) — tap **Install** and the app is replaced in place.
+   15 minutes, immediately when the phone regains internet (while the app process is alive),
+   and when the app comes to the foreground (throttled to once every 5 minutes). When a newer
+   version exists it downloads the APK (resuming a partial `.part` download with HTTP Range
+   after an interruption), verifies the SHA-256 from the manifest, verifies the package name,
+   `versionCode` and that the APK is signed with the **exact same certificate** as the
+   installed app, and then offers it to Android's own installer. Android shows its standard
+   install confirmation sheet (no root needed) — tap **Install** and the app is replaced in
+   place. If the app is in the foreground the installer prompt opens automatically; otherwise
+   a notification ("MediaGrab x.y.z is ready — tap to install") appears and opens it.
 
 The first time the in-app installer runs, Android asks once to allow **Install unknown apps**
-for MediaGrab (the app opens that settings page for you).
+for MediaGrab (the app opens that settings page for you). After that one-time grant, every
+future update is one tap on **Install**.
+
+**One-time bootstrap:** builds up to v1.0.6 polled the private repo with a token and report
+"Update channel is not configured" when built without one. If such a build is installed,
+install the latest GitHub Release APK once via adb (`adb install -r
+mediagrab-<version>.apk`) or on the phone; every release after that updates itself
+automatically. Releases from the public-repo build onward need no token at all.
 
 Settings → **App updates** shows the running version, the current status, a toggle for the
 automatic check and a **Check for updates now** button.
 
-### Private repo access
+### Public repo and update feed
 
-Because the repo is private, the updater authenticates with a fine-grained GitHub token that
-is **read-only for this one repo** (`Contents: Read`). The workflow bakes it into the build
-from the repository secret `UPDATE_TOKEN`, so the token never appears in git. Rotate it by
-updating the secret and pushing (or re-running the workflow). Anyone who extracts the token
-from an APK can read the private repo's releases, so keep APKs of this app to yourself.
+The repository is **public**, so MediaGrab's updater reads `releases/latest` and downloads the
+APK anonymously - no token is baked into the app and no secret is required to ship. Anyone
+can view the source, the releases and the APK; do not put personal data or secrets in the
+repo. (An optional `UPDATE_TOKEN` secret is still supported: if present it is baked in and
+sent as a bearer token to raise GitHub's anonymous API rate limit from 60 to 5000 requests per
+hour; it is never required.)
 
 Repository secrets used by the workflow:
 
@@ -50,12 +65,9 @@ Repository secrets used by the workflow:
 | `KEYSTORE_STORE_PASSWORD` | keystore password |
 | `KEYSTORE_KEY_ALIAS` | key alias (currently `mediagrab`) |
 | `KEYSTORE_KEY_PASSWORD` | key password |
-| `UPDATE_TOKEN` | fine-grained PAT, `Contents: Read` on this repo only |
 
 Without `KEYSTORE_BASE64` the workflow refuses to publish (it will not silently ship a
-debug-signed APK that cannot upgrade the installed app). If `UPDATE_TOKEN` is not set yet, the
-release is still published, but its in-app updater reports "not configured" until a release is
-built with the secret in place.
+debug-signed APK that cannot upgrade the installed app).
 
 ---
 
@@ -78,7 +90,7 @@ pairing code*):
 C:\Android\Sdk\platform-tools\adb.exe pair 192.168.1.x:PORT
 ```
 
-Pure parsing/classification logic has JVM unit tests (53 tests):
+Pure parsing/classification logic has JVM unit tests (55 tests):
 
 ```bash
 .\gradlew.bat testReleaseUnitTest
@@ -93,8 +105,8 @@ release app on the phone is never replaced, and Gradle removes both test APKs af
 .\gradlew.bat connectedDebugAndroidTest
 ```
 
-Local builds carry no `UPDATE_TOKEN` unless you set the `UPDATE_TOKEN` environment variable
-for the build, so the in-app updater reports "not configured" for them.
+Local builds read the public release feed without any token; setting the `UPDATE_TOKEN`
+environment variable for a build only adds a bearer token to raise GitHub API rate limits.
 `MediaGrab.apk` in the project root is the last hand-built signed release (v1.0); the real
 feed is GitHub Releases.
 
@@ -122,8 +134,8 @@ feed is GitHub Releases.
 | `core/Settings.kt` | Persisted quality, Wi-Fi-only, queue-paused, custom save folder and engine preferences. |
 | `ui/PlaylistPicker.kt` | Reusable item picker: per-item ticks, Select all/Clear, From/To range, Saved/Queued badges, skip toggle, live size estimate. |
 | `photo/PhotoExtractor.kt` | Fallback image extractor for X, Reddit and OpenGraph sites. |
-| `update/AppUpdater.kt` | Self-update: polls GitHub Releases, downloads, checks SHA-256 and signature. |
-| `update/UpdateWorker.kt` | WorkManager job: check every 15 min while online; never during a download. |
+| `update/AppUpdater.kt` | Self-update: polls GitHub Releases, resumable download, checks SHA-256, package/version and signer certificate. |
+| `update/UpdateWorker.kt` | WorkManager job: check every 15 min while online, on network reconnect and foreground; never during a download. |
 | `update/UpdateInstallActivity.kt` | Hands the verified APK to Android's PackageInstaller. |
 
 ### The retry ladder
@@ -389,9 +401,10 @@ at its cause and kept as a regression guard where it is pure logic (see `app/src
   unticked can still appear as new later.
 - **App updates need one tap.** Android does not let a sideloaded app silently replace
   itself. MediaGrab downloads and verifies the new version by itself and then shows the
-  system install confirmation; a single tap on **Install** finishes the update. The check runs
-  every 15 minutes while the phone is online and at app open (throttled to once every 5
-  minutes).
+  system install confirmation; a single tap on **Install** finishes the update. Checks run
+  every 15 minutes while the phone is online, immediately when internet returns while the
+  app process is alive, and at app open (throttled to once every 5 minutes). Partial APK
+  downloads resume on the next attempt.
 - **Prebuilt APK install only.** The updater is not part of the hand-built v1.0 APK; it
   arrives with the first release published by GitHub Actions.
 

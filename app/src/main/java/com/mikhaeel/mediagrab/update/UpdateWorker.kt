@@ -14,6 +14,7 @@ import androidx.work.WorkerParameters
 import com.mikhaeel.mediagrab.core.Notifications
 import com.mikhaeel.mediagrab.core.Settings
 import com.mikhaeel.mediagrab.download.Downloads
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -37,14 +38,19 @@ class UpdateWorker(
             return Result.retry()
         }
 
-        val state = AppUpdater.checkAndDownload(applicationContext).getOrNull()
+        val result = AppUpdater.checkAndDownload(applicationContext)
+        val state = result.getOrNull()
         if (state is UpdateState.ReadyToInstall && Settings.notifiedUpdateCode != state.versionCode) {
             // Post once per version so a dismissed notification is not re-posted every period.
             Settings.notifiedUpdateCode = state.versionCode
             Notifications.notifyUpdateReady(applicationContext, state.versionName)
         }
-        // Transient failures (offline, GitHub hiccup) are not retried aggressively: the next
-        // periodic run picks them up, and manual "Check now" is always available in Settings.
+        // Network hiccups are worth a quick retry; permanent failures (bad token, bad
+        // manifest) wait for the next periodic run instead of burning battery/API quota.
+        val error = result.exceptionOrNull()
+        if (state == null && error is IOException && runAttemptCount < MAX_NETWORK_RETRIES) {
+            return Result.retry()
+        }
         return Result.success()
     }
 
@@ -52,7 +58,8 @@ class UpdateWorker(
         private const val PERIODIC_WORK = "app-update-periodic"
         private const val NOW_WORK = "app-update-now"
         const val CHECK_INTERVAL_MINUTES = 15L
-        private const val BACKOFF_MINUTES = 10L
+        private const val BACKOFF_MINUTES = 5L
+        private const val MAX_NETWORK_RETRIES = 3
         private const val MIN_CHECK_GAP_MS = 5 * 60 * 1000L
 
         private val constraints = Constraints.Builder()
@@ -81,7 +88,13 @@ class UpdateWorker(
                 .enqueueUniqueWork(NOW_WORK, ExistingWorkPolicy.KEEP, work)
         }
 
-        private fun checkNowIfDue(context: Context) {
+        /**
+         * Queues a check if the throttle allows it. Called at launch, whenever the phone
+         * regains internet while the app process is alive, and when the app comes to the
+         * foreground, so an edit pushed to GitHub is noticed as soon as possible.
+         */
+        fun checkNowIfDue(context: Context) {
+            if (!AppUpdater.isConfigured || !Settings.autoUpdateApp.value) return
             val elapsed = System.currentTimeMillis() - Settings.lastAppUpdateCheck
             if (elapsed > MIN_CHECK_GAP_MS) checkNow(context)
         }

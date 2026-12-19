@@ -19,8 +19,8 @@ val keystoreProps = Properties().apply {
 val appVersionCode = providers.gradleProperty("appVersionCode").orNull?.toIntOrNull() ?: 1
 val appVersionName = providers.gradleProperty("appVersionName").orNull ?: "1.0"
 
-// Self-update channel: the private GitHub repo the app polls for new releases. The workflow
-// bakes UPDATE_TOKEN (a fine-grained, read-only PAT for this one repo) in from repo secrets.
+// Self-update channel: the public GitHub repo the app polls for new releases. UPDATE_TOKEN
+// is optional (rate-limit only) and is read from the workflow's secret if one is ever set.
 val updateOwner = "mikhaeelatefrizk"
 val updateRepo = "mediagrab"
 val updateToken = (providers.environmentVariable("UPDATE_TOKEN").orNull
