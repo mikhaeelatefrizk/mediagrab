@@ -152,27 +152,37 @@
   verification; `/sdcard/Movies/MediaGrab` 96 files, `/sdcard/Music/MediaGrab` 67 files,
   `/sdcard/Pictures/MediaGrab` 17 files (identical lists before and after), app work dir empty.
 
-## How to finish auto-update (when ready)
-1. Create a fine-grained PAT: https://github.com/settings/personal-access-tokens/new
-   Repository access: Only select repositories -> mikhaeelatefrizk/mediagrab;
-   Repository permissions -> Contents: Read-only; choose an expiry.
-2. Set it as repo secret `UPDATE_TOKEN`:
-   `gh secret set UPDATE_TOKEN -R mikhaeelatefrizk/mediagrab`
-   (or GitHub repo Settings -> Secrets and variables -> Actions -> New repository secret).
-3. Push any commit (or `gh workflow run Release -R mikhaeelatefrizk/mediagrab`) -> CI publishes a
-   token-bearing release.
-4. Install that release once on the S25 via adb (or have the updater do it once a token build
-   is installed). Grant "Install unknown apps" for MediaGrab when prompted
-   (`adb shell appops set com.mikhaeel.mediagrab REQUEST_INSTALL_PACKAGES allow` also works).
-5. Push another change (or re-run) -> the phone's periodic worker downloads, verifies and pops
-   the system install confirmation; tap Install.
-NOT VERIFIED end to end on device yet because no token-bearing release has been installed.
+## Auto-update status (2026-12-19)
+- Public repo + public releases: no token is needed or baked into builds. Every push to `main`
+  publishes a new signed release via CI; use `pwsh -File scripts\ship.ps1 -Message "..."` to
+  test -> commit -> push -> wait for CI -> verify release. The installed app polls
+  `releases/latest` anonymously, resumes partial APK downloads, verifies SHA-256/size/package/
+  versionCode/signature, then shows the system install confirmation (auto-prompt in foreground
+  or tap the ready notification).
+- One-time bootstrap for the S25: the build currently installed (v1.0.5/v1.0.6) predates the
+  public-repo switch and reports "not configured", so install the public release once:
+  `pwsh -File scripts\install-on-phone.ps1 -MdnsPrefix "<S25 mDNS prefix>"` when the phone is
+  on the same network with Wireless debugging on. That script finds the S25 via mDNS, verifies
+  model SM-S931B, downloads the latest public release anonymously, verifies SHA-256/size,
+  `adb install -r`, pre-grants install/notifications/battery whitelist, opens the app once to
+  schedule the update worker, and returns to home.
+- NOT VERIFIED end to end on device yet: phone was away from the network when this was
+  shipped. v1.0.7 is published and anonymously downloadable; automatic update from v1.0.7 to
+  v1.0.8+ still has to be observed on the phone after the bootstrap install.
 
 ## Verification so far
+- 2026-12-19 v1.0.7 shipped: repo made public (`private=false`; anonymous API/release access
+  verified 200); commit c97bebd pushed via scripts/ship.ps1 -> CI run 50513710764 success ->
+  release v1.0.7 published (`mediagrab-1.0.7.apk` 106,627,257 bytes, sha256
+  `c570f466...87928`, versionCode 7). Downloaded anonymously without auth: update.json matches
+  size and sha256, aapt2 shows versionCode 7 / versionName 1.0.7, apksigner signer CN=MediaGrab
+  digest 6abdb8da...1124; temp dir removed. Local `testReleaseUnitTest lintRelease
+  compileDebugAndroidTestKotlin assembleRelease` -> BUILD SUCCESSFUL, 55 unit tests / 0
+  failures, lint 0 errors.
 - 2026-12-18: `.gradlew.bat --console=plain assembleRelease lintRelease` -> BUILD SUCCESSFUL,
   0 errors, 9 pre-existing warnings. CI run 50201869005 succeeded -> release v1.0.4 (code 4);
   update.json sha256 matches downloaded APK; signature CN=MediaGrab digest 6abdb8da...1124.
-  Repo is private (anonymous API/asset access 404); no secrets tracked by git.
+  Repo was private at that time (anonymous API/asset access 404); no secrets tracked by git.
 - 2026-12-19 local: `.\gradlew.bat --console=plain assembleRelease testReleaseUnitTest
   lintRelease -PappVersionCode=5 -PappVersionName=1.0.5` -> BUILD SUCCESSFUL; **22 unit tests,
   0 failures, 0 errors** (`UrlsTest` 5, `FailuresTest` 5, `MediaInfoTest` 8, `YtDlpEngineTest`
