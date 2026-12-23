@@ -1,9 +1,9 @@
 package com.mikhaeel.mediagrab.core
 
 import org.json.JSONObject
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.io.OutputStream
 import java.time.Instant
 import java.util.concurrent.CancellationException
 
@@ -73,11 +73,17 @@ internal class CheckedOutput private constructor(
     }
 }
 
-/** Do not announce success on a partial write, failed close or unreadable destination. */
-internal fun saveCheckReceipt(json: String, output: () -> OutputStream?, reopen: () -> InputStream?) {
+/** Request a non-truncating descriptor. A picker URI can alias an existing file. */
+internal fun saveCheckReceipt(json: String, output: (String) -> FileOutputStream?, reopen: () -> InputStream?) {
     val bytes = json.toByteArray(Charsets.UTF_8)
     val failure = "Could not confirm receipt contents."
-    (output() ?: throw IOException(failure)).use { it.write(bytes) }
+    (output("rw") ?: throw IOException(failure)).use { target ->
+        // Check the handle we will actually write. Refuse non-seekable providers too.
+        if (target.channel.position() != 0L || target.channel.size() != 0L) {
+            throw IOException("Choose a new, empty receipt file.")
+        }
+        target.write(bytes)
+    }
     (reopen() ?: throw IOException(failure)).buffered().use { input ->
         if (bytes.any { input.read() != (it.toInt() and 0xff) } || input.read() != -1) throw IOException(failure)
     }

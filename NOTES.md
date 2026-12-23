@@ -10,7 +10,11 @@
 - **Save check receipt** is offered after matching bytes. Android's document picker requests
   local storage. The checked JSON includes only SHA-256, bytes and the device's UTC check
   time. Even provider-supplied filenames can contain private identifiers. Receipt success
-  requires an exact read-back after close. JVM tests use synthetic streams, labels and JSON.
+  requires an exact read-back after close. A different URI can refer to an existing file.
+  Receipt export requests a non-truncating `rw` handle and checks its position and size
+  before writing. Nonempty or unseekable targets are refused. The provider must honor
+  the requested mode. This cannot undo a picker replacing a file or prevent concurrent
+  writes by another app. JVM tests use synthetic files, streams, labels and JSON.
   Actual picker behavior, device rotation and storage-provider naming still need device checks.
 - Partial retries preserve saved destinations and receipts through fetch failures and
   cancellation. The explicit confirmation covers provider rereads for single and playlist

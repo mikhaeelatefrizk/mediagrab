@@ -3,6 +3,7 @@ package com.mikhaeel.mediagrab.ui
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -68,7 +69,9 @@ internal fun FileCheckButton(job: DownloadJob) {
                         require(uri.scheme == ContentResolver.SCHEME_CONTENT && uri !in job.outputUris)
                         saveCheckReceipt(
                             snapshot,
-                            output = { resolver.openOutputStream(uri, "wt") },
+                            output = { mode ->
+                                resolver.openFileDescriptor(uri, mode)?.let { ParcelFileDescriptor.AutoCloseOutputStream(it) }
+                            },
                             reopen = { resolver.openInputStream(uri) },
                         )
                     }
@@ -80,7 +83,7 @@ internal fun FileCheckButton(job: DownloadJob) {
                 } finally {
                     saving = false
                 }
-                val message = if (success) "Check receipt saved" else "Receipt could not be verified. Check the selected folder."
+                val message = if (success) "Check receipt saved" else "Could not verify receipt. Choose a new file in a local folder."
                 Toast.makeText(context, message, Toast.LENGTH_LONG).show()
             }
         }
@@ -122,7 +125,7 @@ internal fun FileCheckButton(job: DownloadJob) {
                         } else {
                             "Compare the saved files with the bytes MediaGrab sent to storage. " +
                                 "A match cannot establish authenticity. Cloud folders may use mobile data. " +
-                                "A matching file can export a receipt with only its SHA-256, byte count and UTC check time."
+                                "A receipt contains only SHA-256, byte count and UTC check time. Choose a new local file for each receipt."
                         },
                     )
                 }
