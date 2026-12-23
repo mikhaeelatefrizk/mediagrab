@@ -19,7 +19,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONObject
 import java.io.File
@@ -44,8 +43,7 @@ sealed interface UpdateState {
 }
 
 /**
- * In-app updater driven by GitHub Releases of the public repo (an optional read-only token is
- * sent when one was baked in, e.g. for higher rate limits or a private fork).
+ * In-app updater driven by anonymous requests to public GitHub releases.
  *
  * A push to `main` makes GitHub Actions build and sign a new APK, bump the versionCode, and
  * attach `update.json` plus the APK to a release. This object polls `releases/latest`, compares
@@ -63,7 +61,6 @@ object AppUpdater {
 
     private const val TAG = "AppUpdater"
     private const val API = "https://api.github.com"
-    private const val USER_AGENT = "MediaGrab-Updater"
     private const val MANIFEST_ASSET = "update.json"
     private const val UPDATES_DIR = "updates"
     private const val BUFFER_SIZE = 64 * 1024
@@ -83,10 +80,7 @@ object AppUpdater {
     private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val state: StateFlow<UpdateState> = _state.asStateFlow()
 
-    /**
-     * Whether this build knows which repo to poll. The repo is public, so GitHub Releases are
-     * readable without a token; UPDATE_TOKEN is optional and only raises API rate limits.
-     */
+    /** Whether this build knows which public repo to poll. */
     val isConfigured: Boolean
         get() = BuildConfig.UPDATE_OWNER.isNotBlank() && BuildConfig.UPDATE_REPO.isNotBlank()
 
@@ -458,12 +452,6 @@ object AppUpdater {
         return UpdateState.Failed(friendlyError(error))
     }
 
-    private fun Request.Builder.authorizeIfToken(): Request.Builder {
-        val token = runCatching { BuildConfig.UPDATE_TOKEN }.getOrNull()
-        if (!token.isNullOrBlank()) header("Authorization", "Bearer $token")
-        return this
-    }
-
     /**
      * GitHub's primary limit sends 403 with X-RateLimit-Remaining: 0, secondary limits send
      * 403 with Retry-After. Both clear up on their own, so they are worth a quick retry.
@@ -475,17 +463,11 @@ object AppUpdater {
             )
 
     private fun apiGetJson(url: String): JSONObject {
-        val request = Request.Builder()
-            .url(url)
-            .authorizeIfToken()
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", USER_AGENT)
-            .build()
+        val request = PublicUpdateRequests.feed(url)
         client.newCall(request).execute().use { response ->
             when {
                 response.code == 401 ->
-                    error("GitHub rejected the update token (remove or fix UPDATE_TOKEN)")
+                    error("The release feed does not allow public access")
                 isRateLimited(response) ->
                     throw TransientUpdateException("GitHub rate limit reached; will retry")
                 response.code == 403 ->
@@ -503,22 +485,11 @@ object AppUpdater {
 
     /** Opens the release asset download, resuming at [offset] bytes when it is non-zero. */
     private fun requestApk(url: String, offset: Long): Response {
-        val builder = Request.Builder()
-            .url(url)
-            .authorizeIfToken()
-            .header("Accept", "application/octet-stream")
-            .header("User-Agent", USER_AGENT)
-        if (offset > 0) builder.header("Range", "bytes=$offset-")
-        return client.newCall(builder.build()).execute()
+        return client.newCall(PublicUpdateRequests.asset(url, offset)).execute()
     }
 
     private fun downloadText(asset: JSONObject): String {
-        val request = Request.Builder()
-            .url(asset.getString("url"))
-            .authorizeIfToken()
-            .header("Accept", "application/octet-stream")
-            .header("User-Agent", USER_AGENT)
-            .build()
+        val request = PublicUpdateRequests.asset(asset.getString("url"))
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 if (isTransientHttpCode(response.code) || isRateLimited(response)) {

@@ -7,8 +7,8 @@
   compileDebugAndroidTestKotlin` -> commit -> `git push origin main` -> wait for CI to go
   green -> verify the new release has the APK + `update.json`. Use `pwsh -File
   scripts\ship.ps1 -Message "..."` to do all of that in one step.
-- Releases are read anonymously from the public repo; `UPDATE_TOKEN` is optional (rate-limit
-  only) and must never be committed. Never commit `keystore.properties`, `*.jks`,
+- Releases are read anonymously from the public repo. Keep credentials out of the APK,
+  update requests and build inputs. Never commit `keystore.properties`, `*.jks`,
   `local.properties`, APKs or build output either.
 - The phone updates itself from the latest release: background check every 15 minutes, on
   every network reconnect while running, and on foreground; the APK download resumes from

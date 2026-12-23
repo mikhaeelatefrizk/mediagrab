@@ -2,8 +2,8 @@
 
 A self-contained Android media downloader for the Galaxy S25. Share any link - or a whole
 playlist - to it, pick **Video** or **Audio** (and, per download, the quality and audio
-format), and it saves the highest-quality version straight into your Gallery or Music. No
-websites, no ads, no size limits. Optional extras: a playlist item picker, tracked playlists,
+format), and save the best available version to Gallery or Music. File sizes depend on
+free space and the chosen storage provider. Extras include a playlist picker, tracked playlists,
 Wi-Fi-only downloads, pause/resume and reorder, a custom save folder, and optional
 `cookies.txt` import for posts you can already view while signed in.
 
@@ -50,12 +50,11 @@ automatic check and a **Check for updates now** button.
 
 ### Public repo and update feed
 
-The repository is **public**, so MediaGrab's updater reads `releases/latest` and downloads the
-APK anonymously - no token is baked into the app and no secret is required to ship. Anyone
-can view the source, the releases and the APK; do not put personal data or secrets in the
-repo. (An optional `UPDATE_TOKEN` secret is still supported: if present it is baked in and
-sent as a bearer token to raise GitHub's anonymous API rate limit from 60 to 5000 requests per
-hour; it is never required.)
+MediaGrab reads the public release feed, update manifest and APK anonymously. The app
+accepts no GitHub credential at build time. Rate limits trigger a later retry.
+The release workflow signs the APK with the private signing key and uses GitHub's
+temporary workflow credential to publish the release. Keep personal information
+and credentials out of the source and release assets.
 
 Repository secrets used by the workflow:
 
@@ -105,10 +104,9 @@ release app on the phone is never replaced, and Gradle removes both test APKs af
 .\gradlew.bat connectedDebugAndroidTest
 ```
 
-Local builds read the public release feed without any token; setting the `UPDATE_TOKEN`
-environment variable for a build only adds a bearer token to raise GitHub API rate limits.
-`MediaGrab.apk` in the project root is the last hand-built signed release (v1.0); the real
-feed is GitHub Releases.
+Pull requests run the release unit tests, Android lint and instrumentation test compilation.
+The verification workflow does not sign or publish an APK. Install releases from GitHub
+Releases and keep any local signing files outside version control.
 
 ---
 
@@ -123,6 +121,7 @@ feed is GitHub Releases.
 | `core/Failures.kt` | Classifies every failure: offline / transient / extraction / geo / permanent. |
 | `core/Naming.kt` | Sanitizes playlist titles into safe folder names (reserved names, separators, length). |
 | `core/DownloadHistory.kt` | Remembers completed `(url, mode)` pairs so playlists can skip items already saved. |
+| `core/FileReceipt.kt` | Records each output's size and SHA-256 checksum during the copy and checks it on request. |
 | `core/TrackedPlaylists.kt` | Followed playlists and their known-entry baseline for "Check for new items". |
 | `core/Cookies.kt` | Validated, atomic, owner-only import of a Netscape `cookies.txt` into no-backup storage. |
 | `core/Diagnostics.kt` | Crash handler, rotating event log, and the bounded exportable diagnostics report. |
@@ -270,9 +269,31 @@ unless you override them for that share.
   or pending job titles/logs, the last events and recent crash reports. A process-wide crash
   handler records uncaught exceptions to `filesDir/diagnostics/crash-*.txt` (newest 5, 512 KB
   each) before Android finishes the crash. Raw http(s) links in job logs/errors are replaced
-  with `[url]`; cookie contents and the update token are never included (the report also
-  redacts the token defensively). A rotating `events.log` records app
+  with `[url]`. The report avoids reading the cookie jar and masks bearer credentials.
+  Review titles and logs before sharing. A rotating `events.log` records app
   start, engine readiness/updates, queue pauses, playlist enqueues, completions and failures.
+
+### Checking files for research
+
+Use only public or authorized media you have permission to save and study. For a reproducible
+collection, record the public source identifier, access date, permission or licence, app and
+engine versions, selected format and any processing alongside your lab notes. Omit cookies,
+private links and signed URL parameters. Record each output separately.
+
+1. Open the job card, expanding the playlist first if necessary. Tap **File checks**. A new
+   save records the byte count and SHA-256 of the final output sent to Android storage, after
+   any conversion. Hold the checksum to select and copy it into your notes.
+2. Tap **Check now** to read each saved file again. A cloud folder can use data, even with the
+   download queue paused. The app compares files on the phone. It sends no checksum report.
+3. **Matched at last check** means that the stored bytes matched that output at check time.
+   It cannot establish source authenticity, permission, or equivalence to a remote original.
+   **Different content or size** calls for checking the saved copy before analysis. If a file
+   is unreadable or lacks a checksum, its integrity is unknown. Old downloads have no baseline.
+
+The checksums stay with the private queue. Keep your own copy before removing a card,
+retrying a job or clearing history. The queue retains at most 1,000 finished jobs across
+restarts. A partial set appears as failed, with access to successful files. It no longer sets
+the Saved flag. Retry runs the whole set again and can create duplicate files.
 
 ### How photos work
 
@@ -416,7 +437,7 @@ at its cause and kept as a regression guard where it is pure logic (see `app/src
    always explicit about the cause. Failed jobs keep their log across restarts.
 2. `Settings → Update engine now`. Most site breakages are already fixed upstream.
 3. `Settings → Diagnostics → Export diagnostics...` saves a report with versions, settings,
-   queue status, recent events and crash files (raw links redacted; no cookies, no update token).
+   queue status, recent events and crash files. Review it before sharing.
 4. From the PC: `adb logcat -s YtDlpOut:D YtDlpEngine:I JsRuntime:I Downloads:I`
 
 ## Signing

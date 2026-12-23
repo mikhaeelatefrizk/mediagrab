@@ -1,6 +1,16 @@
 # NOTES — MediaGrab (public GitHub repo + self-update)
 
 ## Decisions
+- Pull requests to `main` use the read-only `verify-pr.yml` workflow to run
+  `testReleaseUnitTest`, `lintRelease` and `compileDebugAndroidTestKotlin`. It does not
+  sign or publish a release. Device tests remain separate.
+- File checks record the final output stream in a single pass with a 64 KiB buffer. A separate,
+  explicit check rereads the destination because storage providers can change or truncate data
+  even after a successful write. Cloud providers may use the network for that read.
+- Receipts are keyed by the existing destination URI in the private queue. They contain a
+  byte count and SHA-256 only. Legacy jobs and malformed receipts stay unverified. A missing
+  MediaStore publication or a partial set can no longer create a successful history entry.
+  Past Saved flags are unchanged.
 - Repo: `mikhaeelatefrizk/mediagrab` (main branch). Private through v1.0.6; made **public**
   on 2026-12-19 so the updater needs no token.
 - CI: GitHub Actions (`.github/workflows/release.yml`) on every push to `main` (and manual
@@ -12,9 +22,8 @@
   - WorkManager periodic check every 15 min with network constraint, plus a throttled on-launch
     one-off (5 min gap). Checks are serialized with a Mutex (worker / launch / manual tap never
     overlap). Skips while a media download is active (`Result.retry()`).
-  - GitHub API `releases/latest` read anonymously from the now-public repo (an optional
-    `UPDATE_TOKEN` secret, if ever set, is baked in only to raise API rate limits; builds up to
-    v1.0.6 required a token and reported "not configured" without one).
+  - The app reads the public GitHub feed, manifest and APK anonymously. No build setting can
+    include a GitHub credential for updates. Public API limits still trigger backoff.
   - Verifies SHA-256 + size from `update.json`, package name, versionCode, and that the APK
     signing cert equals the installed app's cert before installing.
   - Install through PackageInstaller session (system confirmation sheet; S25 is not rooted).
@@ -23,7 +32,7 @@
   - Auto-prompt only while MainActivity is RESUMED (repeatOnLifecycle), once per version,
     never during an active download; "update ready" notification posted once per version.
 - Repo secrets configured: KEYSTORE_BASE64, KEYSTORE_STORE_PASSWORD, KEYSTORE_KEY_ALIAS,
-  KEYSTORE_KEY_PASSWORD. `UPDATE_TOKEN` is not needed for the public repo (optional only).
+  KEYSTORE_KEY_PASSWORD. These signing secrets stay separate from update requests.
 - Playlist architecture (added 2026-12-19, version 1.0.5): one `DownloadJob` per playlist
   entry sharing `playlistId` / `playlistTitle` / `playlistIndex` / `playlistCount`;
   `Downloads.enqueuePlaylist(...)` adds the batch atomically; each entry keeps its own retry
@@ -114,7 +123,7 @@
     handler; rotating sanitized `events.log` (128 KB x2); `buildReport` bounded to 200 KB
     with sections for versions/device, extra (engine/js-runtime), settings, queue counts,
     unfinished job titles/errors/logs (no spec URLs), event tail, crash files; redacts
-    `UPDATE_TOKEN` defensively. Settings has "Export diagnostics..." via CreateDocument.
+    bearer credentials defensively. Settings has "Export diagnostics..." via CreateDocument.
     Events logged for app start, engine ready/init failure, self-heal, queue pause/resume,
     Wi-Fi parking, playlist enqueue, completion, failures, folder/cookies changes.
   - **Tests**: +unit tests Naming(5), SizeEstimator(6), Cookies(7), DownloadHistory(6),
@@ -170,6 +179,13 @@
   v1.0.8+ still has to be observed on the phone after the bootstrap install.
 
 ## Verification so far
+- 2026-12-23 local verification with JDK 21 and Android SDK 36. All 71 JVM tests passed,
+  including 10 file integrity tests and 4 anonymous update and redaction tests. Release lint
+  finished with 0 errors, 5 existing dependency warnings and 1 existing Compose hint.
+  Debug instrumentation tests compiled. An artificial build canary was absent from all
+  generated BuildConfig variants. No real credential or media was used for these tests.
+  This run did not install the app, exercise Android storage providers or test the updater
+  on a phone. The file tests used local byte streams, the request tests used no network.
 - 2026-12-19 v1.0.7 shipped: repo made public (`private=false`; anonymous API/release access
   verified 200); commit c97bebd pushed via scripts/ship.ps1 -> CI run 50513710764 success ->
   release v1.0.7 published (`mediagrab-1.0.7.apk` 106,627,257 bytes, sha256
@@ -252,7 +268,7 @@
   `89e0aa77...c92cc6`). Downloaded release APK verified: sha256 and size match update.json,
   aapt2 reports versionCode 6 / versionName 1.0.6, apksigner signer CN=MediaGrab digest
   6abdb8da...1124; temp verify dir removed. `gh secret list` still shows only KEYSTORE_*
-  (no UPDATE_TOKEN), so this release's updater reports "not configured".
+  (no private repository access), so this release's updater reports "not configured".
 - 2026-12-19 auto-update hardening (pending ship):
   - AppUpdater resumable APK download: keeps `update-<code>.apk.part`, sends HTTP Range on
     retry, restarts cleanly on 416 or when server ignores Range, verifies a complete leftover
@@ -282,12 +298,10 @@
     verifies; `bestKnownState` only keeps ReadyToInstall when the file still exists; reset
     `permissionPromptedCode` on process start too; re-prompt when the media queue goes idle
     in the foreground; manifest-first APK selection and strict device matching / grant checks
-    in install-on-phone.ps1; token only from environment (no gradle property fallback).
-  - Decision (2026-12-19): user chose to make the GitHub repo **public** instead of adding
-    UPDATE_TOKEN. Updater treats owner/repo as the config, sends Authorization only when
-    UPDATE_TOKEN is non-blank, and reads public GitHub Releases anonymously (optional token
-    remains rate-limit-only). Workflow no longer requires/fails on UPDATE_TOKEN; keeps
-    optional env secret. Repo history checked: no keystore/APK/credentials ever committed
+    in install-on-phone.ps1.
+  - Decision (2026-12-19): user chose to make the GitHub repo **public**. The updater
+    treats owner/repo as the config. The optional credential mechanism was later removed.
+    Repo history checked: no keystore/APK/credentials ever committed
     (the only matches for cookie are source/test filenames).
   - Pending: installed phone build (v1.0.5/1.0.6) was built for private-repo/token mode and
     reports "not configured"; one manual install of the new public-repo release is needed
@@ -304,8 +318,7 @@
 - The 15-min WorkManager window can cut off a very slow 90 MB download; the partial file is
   resumed by the next check (HTTP Range), so progress is not lost. Updates download over
   metered networks too.
-- The repo is public; an optional UPDATE_TOKEN, if ever baked into an APK, is extractable by
-  design (rate-limit only, read-only). No token is used by default.
+- GitHub's public API rate limits can delay update checks.
 - Android's background-activity-launch rules: if the system drops the installer-confirm launch
   without throwing, the updater shows no error until the next attempt. Not observed in testing
   yet (not device-verified).

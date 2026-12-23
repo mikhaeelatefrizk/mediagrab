@@ -10,10 +10,12 @@ import com.mikhaeel.mediagrab.core.Diagnostics
 import com.mikhaeel.mediagrab.core.DownloadHistory
 import com.mikhaeel.mediagrab.core.FailureKind
 import com.mikhaeel.mediagrab.core.Failures
+import com.mikhaeel.mediagrab.core.FileReceipt
 import com.mikhaeel.mediagrab.core.JobStore
 import com.mikhaeel.mediagrab.core.MediaStoreWriter
 import com.mikhaeel.mediagrab.core.Notifications
 import com.mikhaeel.mediagrab.core.Naming
+import com.mikhaeel.mediagrab.core.SaveIntegrity
 import com.mikhaeel.mediagrab.core.Settings
 import com.mikhaeel.mediagrab.core.TrackedPlaylists
 import com.mikhaeel.mediagrab.engine.DownloadSpec
@@ -570,6 +572,7 @@ object Downloads {
                             error = null,
                             outputUris = emptyList(),
                             outputNames = emptyList(),
+                            receipts = emptyMap(),
                             log = emptyList(),
                         ) else it
                     }
@@ -1005,10 +1008,20 @@ object Downloads {
 
         val uris = mutableListOf<Uri>()
         val names = mutableListOf<String>()
+        val receipts = mutableMapOf<String, FileReceipt>()
         var saveError: String? = null
         for (file in files) {
             MediaStoreWriter.publish(context, file, job.spec.mode, job.playlistTitle)
-                .onSuccess { uris.add(it.uri); names.add(it.displayName) }
+                .onSuccess {
+                    // A provider can return a previously allocated URI. Only the last write
+                    // applies to that destination and the set must remain incomplete.
+                    if (receipts.put(it.uri.toString(), it.receipt) == null) {
+                        uris.add(it.uri)
+                        names.add(it.displayName)
+                    } else {
+                        names[uris.indexOf(it.uri)] = it.displayName
+                    }
+                }
                 .onFailure { e ->
                     saveError = e.message ?: "Could not save ${file.name}"
                     appendLog(id, owner, "save failed: ${e.message}")
@@ -1020,7 +1033,7 @@ object Downloads {
             return
         }
 
-        val partial = saveError?.takeIf { uris.size < files.size }
+        val complete = SaveIntegrity.complete(files.size, uris.map { it.toString() }, receipts)
         val done = mutateIfLive(id, owner) {
             // Some extractors return flat playlist entries without titles (SoundCloud sets
             // are one). Now that the real filename is known, replace the placeholder with
@@ -1039,7 +1052,7 @@ object Downloads {
             it.copy(
                 title = displayTitle,
                 titleIsPlaceholder = false,
-                status = JobStatus.COMPLETED,
+                status = if (complete) JobStatus.COMPLETED else JobStatus.FAILED,
                 statusLine = run {
                     val dest = Settings.outputFolderLabel.value
                         ?: job.playlistTitle?.takeIf { it.isNotBlank() }?.let { Naming.folderName(it) }
@@ -1050,13 +1063,15 @@ object Downloads {
                 progress = 100f,
                 outputUris = uris,
                 outputNames = names,
-                error = partial?.let { "${uris.size} of ${files.size} files saved - $it" },
+                receipts = receipts,
+                error = if (complete) null else "${receipts.size} of ${files.size} files saved. " +
+                    (saveError ?: "The folder reused a destination."),
             )
         }
         persist()
         if (done) {
-            DownloadHistory.mark(context, job.spec.url, job.spec.mode)
-            Diagnostics.event(TAG, "completed '${job.title}' (${job.spec.mode})")
+            if (complete) DownloadHistory.mark(context, job.spec.url, job.spec.mode)
+            Diagnostics.event(TAG, "saved ${uris.size} of ${files.size} files (${job.spec.mode})")
             notifyDone(context, id)
         }
     }

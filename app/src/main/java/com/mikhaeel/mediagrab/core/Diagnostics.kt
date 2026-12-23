@@ -22,8 +22,7 @@ import kotlin.system.exitProcess
  *  - `crash-<timestamp>.txt`: last uncaught exception, at most 5 kept, 512 KB each.
  *  - `events.log` (+ `events.log.1` when rotated): small timestamped event ring, 128 KB each.
  *
- * Nothing here may ever throw into its caller, and nothing reads the cookie jar or embeds
- * the update token (the report additionally redacts the token defensively).
+ * Nothing here may ever throw into its caller. Reports never read the cookie jar.
  */
 object Diagnostics {
 
@@ -169,8 +168,8 @@ object Diagnostics {
         sb.append(runCatching { crashDetails(crashes) }.getOrNull() ?: "(could not read crash reports)\n")
 
         // Job logs, error text and crash files can contain raw https URLs (yt-dlp prints
-        // them). The exported report must be safe to share: redact URLs and the token.
-        val report = redactUpdateToken(redactUrls(sb.toString()))
+        // them). Redact those links and credentials from pre-upgrade logs too.
+        val report = redactCredentials(redactUrls(sb.toString()))
         return truncateUtf8(report, MAX_REPORT_BYTES, "\n… report truncated\n")
     }
 
@@ -405,10 +404,12 @@ object Diagnostics {
         bytes.toString(Charsets.UTF_8)
     }.getOrNull()
 
-    private fun redactUpdateToken(text: String): String {
-        val token = runCatching { BuildConfig.UPDATE_TOKEN }.getOrNull()
-        return if (token.isNullOrBlank()) text else text.replace(token, "[redacted]")
-    }
+    private val CREDENTIAL_PATTERN = Regex(
+        """\b(?:Bearer[ \t]+\S+|(?:gh[pousr]_|github_pat_)[a-z0-9_]+)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    internal fun redactCredentials(text: String): String = CREDENTIAL_PATTERN.replace(text, "[redacted]")
 
     private val URL_PATTERN = Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
 
