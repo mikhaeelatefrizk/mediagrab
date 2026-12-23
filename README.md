@@ -290,10 +290,42 @@ private links and signed URL parameters. Record each output separately.
    **Different content or size** calls for checking the saved copy before analysis. If a file
    is unreadable or lacks a checksum, its integrity is unknown. Old downloads have no baseline.
 
-The checksums stay with the private queue. Keep your own copy before removing a card,
-retrying a job or clearing history. The queue retains at most 1,000 finished jobs across
-restarts. A partial set appears as failed, with access to successful files. It no longer sets
-the Saved flag. Retry runs the whole set again and can create duplicate files.
+The checksums stay with the private queue. Keep a separate record before removing a card
+or clearing history. The queue retains up to 1,000 ordinary finished jobs across restarts.
+Active jobs, partial saves, interrupted writes and their playlists stay outside that limit.
+**Clear finished** keeps them too. Removing an individual card or playlist explicitly
+discards its recovery information.
+
+### Recovering an incomplete save
+
+Keep the failed card. **Open**, **Share** and **File checks** remain available for the
+files already saved. The set does not receive a Saved flag while incomplete.
+
+1. Restore access to the original folder and check that your current save folder has space.
+   Changing custom folders releases the earlier permission. If needed, choose the original
+   folder again in Settings before retrying.
+2. Tap **Retry** or **Retry failed items** on the playlist. Choose **Check and retry**
+   to allow the app to reread the saved files. This can use data for cloud storage, and
+   the job still fetches the source set again.
+3. MediaGrab compares the new files and the saved copies with the recorded byte counts
+   and SHA-256 values. It reuses each verified copy once, even if the order changed,
+   and writes missing items to the current save folder. Identical items in the original
+   set keep separate copies.
+
+If an earlier copy is unreadable, changed or lacks a checksum, recovery stops before
+writing. Check the original files and permissions. If the source has changed and you
+need the new version, start a separate job and keep the old records. A new job can
+create additional copies. Older partial saves lack the original total, so a retry
+requires a larger set than the number already saved and cannot verify the original count.
+
+If Android stops the app between files, a restored partial record requires another
+**Check and retry**. If a write was in progress or cleanup could not be confirmed,
+**Retry failed items** skips that entry. Use **Show items** to open its individual card.
+Tap **Retry** to see the intended filename and check the original folder. The provider
+may have renamed the file. Choose **Cancel** if a copy exists or you are unsure. Keep
+that copy separate until you can verify it. Choose **File missing. Retry** only if you
+have checked that the output is absent. The app cannot automatically verify or adopt
+a file that has no saved checksum.
 
 ### How photos work
 

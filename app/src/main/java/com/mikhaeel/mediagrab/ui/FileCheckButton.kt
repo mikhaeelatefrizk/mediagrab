@@ -35,13 +35,15 @@ internal fun FileCheckButton(job: DownloadJob) {
     if (!open) return
 
     val resolver = LocalContext.current.contentResolver
-    val results = remember(job.id, job.receipts) { mutableStateMapOf<Int, FileCheck>() }
-    var checking by remember(job.id, job.receipts) { mutableStateOf(false) }
+    // The provider can rename a file and a retry can reorder destinations.
+    // A result belongs to the checked URI and receipt, never to a list position.
+    val results = remember(job.id, job.outputUris, job.receipts) { mutableStateMapOf<String, FileCheck>() }
+    var checking by remember(job.id, job.outputUris, job.receipts) { mutableStateOf(false) }
     if (checking) {
         // Leaving the dialog cancels the effect. Keep only one open stream at a time.
-        LaunchedEffect(job.id, job.receipts) {
-            for ((index, uri) in job.outputUris.withIndex()) {
-                results[index] = withContext(Dispatchers.IO) {
+        LaunchedEffect(job.id, job.outputUris, job.receipts) {
+            for (uri in job.outputUris) {
+                results[uri.toString()] = withContext(Dispatchers.IO) {
                     SaveIntegrity.check(
                         receipt = job.receipts[uri.toString()],
                         open = { resolver.openInputStream(uri) },
@@ -68,7 +70,8 @@ internal fun FileCheckButton(job: DownloadJob) {
                     )
                 }
                 items(job.outputUris.size) { i ->
-                    val receipt = job.receipts[job.outputUris[i].toString()]
+                    val key = job.outputUris[i].toString()
+                    val receipt = job.receipts[key]
                     HorizontalDivider()
                     Text("File ${i + 1} · ${job.outputNames.getOrNull(i).orEmpty()}")
                     if (receipt != null) {
@@ -78,7 +81,7 @@ internal fun FileCheckButton(job: DownloadJob) {
                         }
                     }
                     Text(
-                        when (results[i]) {
+                        when (results[key]) {
                             FileCheck.MATCH -> "Matched at last check"
                             FileCheck.DIFFERENT -> "Different content or size"
                             FileCheck.UNAVAILABLE -> "Could not read the file. Check its location and permissions."
