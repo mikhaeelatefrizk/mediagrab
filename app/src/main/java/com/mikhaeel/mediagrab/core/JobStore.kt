@@ -109,6 +109,7 @@ object JobStore {
         put("resumeAt", job.resumeAt)
         put("outputNames", JSONArray(job.outputNames))
         put("outputUris", JSONArray(job.outputUris.map { it.toString() }))
+        if (job.receipts.isNotEmpty()) put("receipts", SaveIntegrity.encode(job.receipts))
         put("playlistId", job.playlistId ?: JSONObject.NULL)
         put("playlistTitle", job.playlistTitle ?: JSONObject.NULL)
         put("playlistIndex", job.playlistIndex)
@@ -151,6 +152,7 @@ object JobStore {
         )
 
         val saved = enumOr(o.optString("status"), JobStatus.QUEUED)
+        val uris = o.optJSONArray("outputUris").toStringList()
         // Anything that was mid-flight when we died goes back into the queue - and says so,
         // rather than carrying a frozen "42% · 1m left" until it gets a slot.
         val interrupted = saved == JobStatus.RUNNING || saved == JobStatus.SAVING || saved == JobStatus.WAITING
@@ -165,7 +167,8 @@ object JobStore {
             attempts = o.optInt("attempts", 0),
             resumeAt = if (interrupted) 0L else o.optLong("resumeAt", 0L),
             outputNames = o.optJSONArray("outputNames").toStringList(),
-            outputUris = o.optJSONArray("outputUris").toStringList().map(Uri::parse),
+            outputUris = uris.map(Uri::parse),
+            receipts = SaveIntegrity.decode(o.optJSONObject("receipts"), uris),
             log = o.optJSONArray("log").toStringList(),
             playlistId = o.stringOrNull("playlistId"),
             playlistTitle = o.stringOrNull("playlistTitle"),

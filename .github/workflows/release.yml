@@ -75,10 +75,6 @@ jobs:
           echo "name=1.0.$CODE" >> "$GITHUB_OUTPUT"
 
       - name: Test, build and lint release APK
-        env:
-          # The repo is public, so updates work without a token. The secret stays optional:
-          # if it is ever set, it is baked in and raises the phone's GitHub API rate limit.
-          UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
         run: |
           set -euo pipefail
           chmod +x gradlew

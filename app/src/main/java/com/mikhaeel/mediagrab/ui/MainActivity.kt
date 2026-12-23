@@ -952,6 +952,7 @@ private fun formatRelativeTime(timestamp: Long, now: Long = System.currentTimeMi
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun JobCard(job: DownloadJob) {
     val context = LocalContext.current
@@ -1077,11 +1078,18 @@ private fun JobCard(job: DownloadJob) {
                 }
             }
 
-            if (job.status == JobStatus.COMPLETED && job.outputUris.isNotEmpty()) {
+            if (job.isTerminal && job.outputUris.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
-                Row {
+                if (failed) {
+                    Text(
+                        "Retry saves the entire set again and may duplicate files. Keep any checksums you need first.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                FlowRow {
                     TextButton(onClick = { openMedia(context, job.outputUris.first()) }) { Text("Open") }
                     TextButton(onClick = { shareMedia(context, job.outputUris) }) { Text("Share") }
+                    FileCheckButton(job)
                 }
             }
 
@@ -1426,7 +1434,7 @@ private fun SettingsSheet(onDismiss: () -> Unit) {
             Text("Diagnostics", style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(4.dp))
             Text(
-                "Export app and engine versions, settings, queue status, recent errors and crash logs. Links are redacted; cookies and the update token are never included.",
+                "Export versions, settings, queue status, recent errors and crash logs. Links are redacted. Review the report for private titles before sharing.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

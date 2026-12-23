@@ -28,7 +28,7 @@ object MediaStoreWriter {
     const val ALBUM = "MediaGrab"
     private val folderLock = Any()
 
-    data class Published(val uri: Uri, val displayName: String, val relativePath: String)
+    data class Published(val uri: Uri, val displayName: String, val relativePath: String, val receipt: FileReceipt)
 
     fun publish(
         context: Context,
@@ -90,24 +90,27 @@ object MediaStoreWriter {
         val uri = resolver.insert(collection, values)
             ?: error("MediaStore refused to create an entry for ${file.name}")
 
-        try {
-            resolver.openOutputStream(uri, "w")?.use { out ->
-                file.inputStream().use { input -> input.copyTo(out, DEFAULT_BUFFER_SIZE * 8) }
-            } ?: error("could not open output stream for $uri")
-
-            resolver.update(
-                uri,
-                ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
-                null,
-                null,
+        val receipt = try {
+            SaveIntegrity.copy(
+                expectedBytes = file.length(),
+                input = { file.inputStream() },
+                output = { resolver.openOutputStream(uri, "w") },
+                publish = {
+                    resolver.update(
+                        uri,
+                        ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                        null,
+                        null,
+                    )
+                },
             )
         } catch (e: Exception) {
             runCatching { resolver.delete(uri, null, null) }
             throw e
         }
 
-        Log.i(TAG, "published ${file.name} -> $relativePath")
-        return Published(uri, file.name, relativePath)
+        Log.i(TAG, "published file to MediaStore")
+        return Published(uri, file.name, relativePath, receipt)
     }
 
     /**
@@ -148,10 +151,12 @@ object MediaStoreWriter {
             DocumentsContract.createDocument(resolver, parentUri, mime, file.name)
         }.getOrNull() ?: error("Could not create ${file.name} in the custom save location")
 
-        try {
-            resolver.openOutputStream(docUri, "w")?.use { out ->
-                file.inputStream().use { input -> input.copyTo(out, DEFAULT_BUFFER_SIZE * 8) }
-            } ?: error("could not open output stream for $docUri")
+        val receipt = try {
+            SaveIntegrity.copy(
+                expectedBytes = file.length(),
+                input = { file.inputStream() },
+                output = { resolver.openOutputStream(docUri, "w") },
+            )
         } catch (e: Exception) {
             runCatching { DocumentsContract.deleteDocument(resolver, docUri) }
             throw e
@@ -159,8 +164,8 @@ object MediaStoreWriter {
 
         val label = Settings.outputFolderLabel.value?.takeIf { it.isNotBlank() } ?: "Custom folder"
         val relativePath = if (folder != null) "$label/$folder" else label
-        Log.i(TAG, "published ${file.name} -> $relativePath (custom folder)")
-        return Published(docUri, file.name, relativePath)
+        Log.i(TAG, "published file to custom folder")
+        return Published(docUri, file.name, relativePath, receipt)
     }
 
     private fun findChildDirectory(

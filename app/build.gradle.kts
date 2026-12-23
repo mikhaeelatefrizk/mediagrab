@@ -19,13 +19,9 @@ val keystoreProps = Properties().apply {
 val appVersionCode = providers.gradleProperty("appVersionCode").orNull?.toIntOrNull() ?: 1
 val appVersionName = providers.gradleProperty("appVersionName").orNull ?: "1.0"
 
-// Self-update channel: the public GitHub repo the app polls for new releases. UPDATE_TOKEN
-// is optional (rate-limit only) and is read from the workflow's secret if one is ever set.
+// Public updates use anonymous requests. Never embed a GitHub credential in a distributable APK.
 val updateOwner = "mikhaeelatefrizk"
 val updateRepo = "mediagrab"
-// Only the environment variable is read (set from the workflow secret in CI); never store a
-// token in gradle.properties or the repo.
-val updateToken = (providers.environmentVariable("UPDATE_TOKEN").orNull ?: "").trim()
 
 android {
     namespace = "com.mikhaeel.mediagrab"
@@ -43,11 +39,6 @@ android {
 
         buildConfigField("String", "UPDATE_OWNER", "\"$updateOwner\"")
         buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
-        buildConfigField(
-            "String",
-            "UPDATE_TOKEN",
-            "\"${updateToken.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
-        )
 
         // Galaxy S25 is arm64. Restricting to one ABI keeps the APK ~90 MB instead of ~250 MB,
         // since youtubedl-android ships a full Python + ffmpeg payload per ABI.

@@ -45,8 +45,8 @@ class UpdateWorker(
             Settings.notifiedUpdateCode = state.versionCode
             Notifications.notifyUpdateReady(applicationContext, state.versionName)
         }
-        // Network hiccups are worth a quick retry; permanent failures (bad token, bad
-        // manifest) wait for the next periodic run instead of burning battery/API quota.
+        // Retry network hiccups promptly. Permanent failures such as an invalid manifest
+        // wait for the next periodic run to conserve battery and API quota.
         val error = result.exceptionOrNull()
         if (state == null && error is IOException && runAttemptCount < MAX_NETWORK_RETRIES) {
             return Result.retry()

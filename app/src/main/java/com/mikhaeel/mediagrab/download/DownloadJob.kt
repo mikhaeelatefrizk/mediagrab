@@ -1,6 +1,7 @@
 package com.mikhaeel.mediagrab.download
 
 import android.net.Uri
+import com.mikhaeel.mediagrab.core.FileReceipt
 import com.mikhaeel.mediagrab.engine.DownloadSpec
 
 enum class JobStatus {
@@ -41,6 +42,8 @@ data class DownloadJob(
     val playlistCount: Int = 0,
     /** Title is the "Item N" placeholder for a flat playlist entry with no title. */
     val titleIsPlaceholder: Boolean = false,
+    /** Keyed by the destination URI. Empty for jobs saved before receipts were supported. */
+    val receipts: Map<String, FileReceipt> = emptyMap(),
 ) {
     val isPlaylistEntry: Boolean get() = playlistId != null
 
