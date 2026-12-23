@@ -1,6 +1,17 @@
 # NOTES — MediaGrab (public GitHub repo + self-update)
 
 ## Decisions
+- A job's output name is the requested label. Only an explicit file check asks the provider
+  for the display name of that exact URI. This avoids adding a metadata query between a
+  provider write and its durable checkpoint. Unavailable metadata cannot erase a byte match.
+- JobStore reads old URI and filename arrays by original slot, keeping unaffected associations.
+  Unequal array lengths leave names unknown. Incomplete records keep the invalid-count guard
+  so removing a corrupt slot cannot authorize an automatic retry.
+- **Save check receipt** is offered after matching bytes. Android's document picker requests
+  local storage. The checked JSON includes only SHA-256, bytes and the device's UTC check
+  time. Even provider-supplied filenames can contain private identifiers. Receipt success
+  requires an exact read-back after close. JVM tests use synthetic streams, labels and JSON.
+  Actual picker behavior, device rotation and storage-provider naming still need device checks.
 - Partial retries preserve saved destinations and receipts through fetch failures and
   cancellation. The explicit confirmation covers provider rereads for single and playlist
   retries. Restoring an interrupted job with outputs requires a fresh confirmation.
