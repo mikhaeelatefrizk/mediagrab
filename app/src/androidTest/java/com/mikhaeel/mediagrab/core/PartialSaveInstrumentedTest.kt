@@ -6,6 +6,7 @@ import com.mikhaeel.mediagrab.download.DownloadJob
 import com.mikhaeel.mediagrab.download.JobStatus
 import com.mikhaeel.mediagrab.engine.DownloadSpec
 import com.mikhaeel.mediagrab.engine.MediaMode
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -66,5 +67,34 @@ class PartialSaveInstrumentedTest {
             receipts = emptyMap(), expectedOutputCount = null,
         )
         assertEquals(JobStatus.QUEUED, JobStore.fromJson(JobStore.toJson(clean))?.status)
+    }
+
+    @Test fun missingLabelsNeverReassignAnotherDestinationsNameAcrossRestarts() {
+        val second = Uri.parse("content://example.test/outputs/2")
+        val original = job.copy(
+            outputUris = listOf(uri, second),
+            outputNames = listOf("", "second.bin"),
+            receipts = job.receipts + (second.toString() to FileReceipt(3, "b".repeat(64))),
+        )
+        var queue = JobStore.toJson(original)
+        repeat(2) {
+            val restored = checkNotNull(JobStore.fromJson(JSONObject(queue.toString())))
+            assertEquals(original.outputNames, restored.outputNames)
+            assertEquals(original.outputUris, restored.outputUris)
+            assertEquals(original.receipts, restored.receipts)
+            assertEquals(-1, restored.expectedOutputCount)
+            queue = JobStore.toJson(restored)
+        }
+    }
+
+    @Test fun missingDestinationDoesNotTriggerBlindResume() {
+        val queue = JobStore.toJson(job.copy(status = JobStatus.SAVING))
+            .put("outputUris", JSONArray().put(JSONObject.NULL))
+        val restored = checkNotNull(JobStore.fromJson(queue))
+        assertEquals(JobStatus.FAILED, restored.status)
+        assertTrue(restored.outputUris.isEmpty())
+        assertTrue(restored.outputNames.isEmpty())
+        assertTrue(restored.needsRecovery)
+        assertEquals(-1, restored.expectedOutputCount)
     }
 }

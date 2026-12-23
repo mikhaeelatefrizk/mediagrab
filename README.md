@@ -122,6 +122,7 @@ Releases and keep any local signing files outside version control.
 | `core/Naming.kt` | Sanitizes playlist titles into safe folder names (reserved names, separators, length). |
 | `core/DownloadHistory.kt` | Remembers completed `(url, mode)` pairs so playlists can skip items already saved. |
 | `core/FileReceipt.kt` | Records each output's size and SHA-256 checksum during the copy and checks it on request. |
+| `core/CheckedOutput.kt` | Restores filename associations, records a fresh destination check, and verifies the exported JSON receipt. |
 | `core/TrackedPlaylists.kt` | Followed playlists and their known-entry baseline for "Check for new items". |
 | `core/Cookies.kt` | Validated, atomic, owner-only import of a Netscape `cookies.txt` into no-backup storage. |
 | `core/Diagnostics.kt` | Crash handler, rotating event log, and the bounded exportable diagnostics report. |
@@ -283,15 +284,24 @@ private links and signed URL parameters. Record each output separately.
 1. Open the job card, expanding the playlist first if necessary. Tap **File checks**. A new
    save records the byte count and SHA-256 of the final output sent to Android storage, after
    any conversion. Hold the checksum to select and copy it into your notes.
-2. Tap **Check now** to read each saved file again. A cloud folder can use data, even with the
-   download queue paused. The app compares files on the phone. It sends no checksum report.
+2. The **Requested name** can differ from the actual filename if Android resolved a collision
+   or someone renamed a file. Tap **Check now** to read each saved file and ask its storage
+   provider for the **Name at check**. A cloud folder can use data, even with the download
+   queue paused. If the name is unavailable, the file can still match by content.
 3. **Matched at last check** means that the stored bytes matched that output at check time.
    It cannot establish source authenticity, permission, or equivalence to a remote original.
    **Different content or size** calls for checking the saved copy before analysis. If a file
    is unreadable or lacks a checksum, its integrity is unknown. Old downloads have no baseline.
 
-The checksums stay with the private queue. Keep a separate record before removing a card
-or clearing history. The queue retains up to 1,000 ordinary finished jobs across restarts.
+4. After a match, select **Save check receipt** for that file and choose a local destination.
+   MediaGrab reads the JSON file back before reporting success. It contains exactly `sha256`,
+   `bytes` and `checkedAtUtc`. The time comes from the device clock when the bytes matched.
+   Keep the file name and attribution in your own notes. The receipt omits names, links and
+   locations. It is an unsigned record of one check and cannot prove ownership or licensing.
+   A later change to the file requires another check.
+
+The original checksums stay with the private queue. Keep a separate record before removing
+a card or clearing history. The queue retains up to 1,000 ordinary finished jobs across restarts.
 Active jobs, partial saves, interrupted writes and their playlists stay outside that limit.
 **Clear finished** keeps them too. Removing an individual card or playlist explicitly
 discards its recovery information.

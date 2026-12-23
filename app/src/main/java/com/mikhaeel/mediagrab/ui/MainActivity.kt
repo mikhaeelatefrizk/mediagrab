@@ -102,6 +102,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import coil.compose.AsyncImage
 import com.mikhaeel.mediagrab.BuildConfig
+import com.mikhaeel.mediagrab.core.CheckedOutput
 import com.mikhaeel.mediagrab.core.Cookies
 import com.mikhaeel.mediagrab.core.Diagnostics
 import com.mikhaeel.mediagrab.core.EngineChannel
@@ -1015,8 +1016,11 @@ private fun JobCard(job: DownloadJob) {
         failed -> job.error ?: job.statusLine
         job.status == JobStatus.WAITING && job.resumeAt > now ->
             "Retrying in ${formatSeconds((job.resumeAt - now) / 1000)}"
-        job.status == JobStatus.COMPLETED && job.outputNames.isNotEmpty() ->
-            job.outputNames.first() + if (job.outputNames.size > 1) "  (+${job.outputNames.size - 1} more)" else ""
+        job.status == JobStatus.COMPLETED && job.outputUris.isNotEmpty() -> {
+            val requested = CheckedOutput.displayLabel(job.outputNames.firstOrNull())
+            val label = if (requested != null) "Requested name: $requested" else "Saved name unconfirmed"
+            label + if (job.outputUris.size > 1) "  (+${job.outputUris.size - 1} more)" else ""
+        }
         else -> job.statusLine
     }
     val textColor = if (failed) MaterialTheme.colorScheme.onErrorContainer

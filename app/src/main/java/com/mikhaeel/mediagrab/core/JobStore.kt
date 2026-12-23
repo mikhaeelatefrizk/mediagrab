@@ -166,7 +166,8 @@ object JobStore {
         )
 
         val saved = enumOr(o.optString("status"), JobStatus.QUEUED)
-        val uris = o.optJSONArray("outputUris").toStringList()
+        val outputs = StoredOutputs(o)
+        val uris = outputs.uris
         // Anything that was mid-flight when we died goes back into the queue - and says so,
         // rather than carrying a frozen "42% · 1m left" until it gets a slot.
         val interrupted = saved == JobStatus.RUNNING || saved == JobStatus.SAVING || saved == JobStatus.WAITING
@@ -174,7 +175,8 @@ object JobStore {
         val unconfirmed = if (o.has("unconfirmedOutput")) {
             (o.opt("unconfirmedOutput") as? String)?.takeIf { it.isNotBlank() } ?: "Unknown output"
         } else null
-        val review = unconfirmed != null || (uris.isNotEmpty() && (interrupted || saved == JobStatus.QUEUED))
+        val review = unconfirmed != null ||
+            ((uris.isNotEmpty() || outputs.incomplete) && (interrupted || saved == JobStatus.QUEUED))
         DownloadJob(
             id = o.getString("id"),
             spec = spec,
@@ -198,13 +200,15 @@ object JobStore {
             unconfirmedOutput = unconfirmed,
             attempts = o.optInt("attempts", 0),
             resumeAt = if (interrupted) 0L else o.optLong("resumeAt", 0L),
-            outputNames = o.optJSONArray("outputNames").toStringList(),
+            outputNames = outputs.requestedNames,
             outputUris = uris.map(Uri::parse),
             receipts = SaveIntegrity.decode(o.optJSONObject("receipts"), uris),
             // Distinguish a legacy missing count from a corrupt or rounded count.
-            expectedOutputCount = if (o.has("expectedOutputCount")) {
-                o.opt("expectedOutputCount") as? Int ?: -1
-            } else null,
+            expectedOutputCount = when {
+                outputs.incomplete -> -1
+                o.has("expectedOutputCount") -> o.opt("expectedOutputCount") as? Int ?: -1
+                else -> null
+            },
             log = o.optJSONArray("log").toStringList(),
             playlistId = o.stringOrNull("playlistId"),
             playlistTitle = o.stringOrNull("playlistTitle"),
