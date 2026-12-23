@@ -293,7 +293,9 @@ private links and signed URL parameters. Record each output separately.
    **Different content or size** calls for checking the saved copy before analysis. If a file
    is unreadable or lacks a checksum, its integrity is unknown. Old downloads have no baseline.
 
-4. After a match, select **Save check receipt** for that file and choose a local destination.
+4. After a match, select **Save check receipt** and choose a new file in a local folder.
+   Avoid replacing an existing document. MediaGrab checks that the destination is empty
+   before writing. If the provider cannot confirm this, try a new name in local storage.
    MediaGrab reads the JSON file back before reporting success. It contains exactly `sha256`,
    `bytes` and `checkedAtUtc`. The time comes from the device clock when the bytes matched.
    Keep the file name and attribution in your own notes. The receipt omits names, links and

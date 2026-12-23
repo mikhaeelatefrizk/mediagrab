@@ -7,13 +7,18 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
-import java.io.ByteArrayOutputStream
+import org.junit.rules.TemporaryFolder
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.time.Instant
 import java.util.concurrent.CancellationException
 
 class CheckedOutputTest {
+    @get:Rule val folder = TemporaryFolder()
+
     private val abc = FileReceipt(3L, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 
     private fun outputs(uris: List<Any>, labels: List<Any>): StoredOutputs {
@@ -99,20 +104,54 @@ class CheckedOutputTest {
         }
     }
 
+    @Test fun receiptExportCannotOverwriteExistingBytesEvenUnderAnotherName() {
+        val json = checkNotNull(CheckedOutput.check(abc, { "abc".byteInputStream() }, { null }).receiptJson())
+        for (existing in listOf("abc", "x".repeat(json.length), json, json + "older")) {
+            val file = folder.newFile().apply { writeText(existing) }
+            RandomAccessFile(file, "rw").use { target ->
+                val stream = FileOutputStream(target.fd)
+                assertThrows(IOException::class.java) {
+                    saveCheckReceipt(json, { stream }, { file.inputStream() })
+                }
+                assertFalse(stream.channel.isOpen)
+            }
+            assertEquals(existing, file.readText())
+        }
+    }
+
+    @Test fun aMispositionedEmptyFileIsLeftUntouched() {
+        val file = folder.newFile()
+        RandomAccessFile(file, "rw").use { target ->
+            target.seek(5)
+            assertThrows(IOException::class.java) {
+                saveCheckReceipt("{}", { FileOutputStream(target.fd) }, { file.inputStream() })
+            }
+        }
+        assertEquals(0L, file.length())
+    }
+
     @Test fun receiptVerificationRequiresExactContentsAndSuccessfulClose() {
         val json = checkNotNull(CheckedOutput.check(abc, { "abc".byteInputStream() }, { null }).receiptJson())
-        val bytes = ByteArrayOutputStream()
-        saveCheckReceipt(json, { bytes }, { bytes.toByteArray().inputStream() })
-        assertEquals(json, bytes.toString("UTF-8"))
+        val file = folder.newFile()
+        RandomAccessFile(file, "rw").use { target ->
+            saveCheckReceipt(json, { mode ->
+                assertEquals("rw", mode)
+                FileOutputStream(target.fd)
+            }, { file.inputStream() })
+        }
+        assertEquals(json, file.readText())
         for (invalid in listOf("", json.dropLast(1), json + "extra", "x" + json.drop(1))) {
             assertThrows(IOException::class.java) {
-                saveCheckReceipt(json, { ByteArrayOutputStream() }, { invalid.byteInputStream() })
+                saveCheckReceipt(json, { folder.newFile().outputStream() }, { invalid.byteInputStream() })
             }
         }
         assertThrows(IOException::class.java) { saveCheckReceipt(json, { null }, { error("No read") }) }
-        assertThrows(IOException::class.java) { saveCheckReceipt(json, { ByteArrayOutputStream() }, { null }) }
-        val broken = object : ByteArrayOutputStream() {
-            override fun close() = throw IOException("Close failed")
+        assertThrows(IOException::class.java) { saveCheckReceipt(json, { folder.newFile().outputStream() }, { null }) }
+        val broken = object : FileOutputStream(folder.newFile()) {
+            override fun close() {
+                super.close()
+                throw IOException("Close failed")
+            }
         }
         assertThrows(IOException::class.java) { saveCheckReceipt(json, { broken }, { error("No read") }) }
     }
