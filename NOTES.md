@@ -1,6 +1,28 @@
 # NOTES — MediaGrab (public GitHub repo + self-update)
 
 ## Decisions
+- Partial retries preserve saved destinations and receipts through fetch failures and
+  cancellation. The explicit confirmation covers provider rereads for single and playlist
+  retries. Restoring an interrupted job with outputs requires a fresh confirmation.
+- SaveBatch checks the previous count when known, matches each receipt to one incoming
+  file and rereads all earlier destinations before publishing anything. A cloud-backed
+  folder can use data. Only incoming bytes that correspond to a previous success have
+  a baseline. A successful retry cannot prove every source item stayed identical.
+- A newly allocated URI already retained by this job is rejected before opening a write
+  stream or entering cleanup. Before each provider write, the worker syncs and reads back
+  a pending filename in the existing atomic queue. It checkpoints the saved receipt or a
+  confirmed failure before continuing. Routine queue snapshots are captured inside the
+  same write lock so an older pending write cannot replace a newer checkpoint.
+- A write interrupted before its receipt was committed can leave an unverified file.
+  An unresolved filename or uncertain cleanup blocks automatic and bulk retry.
+  The individual card requires the user to check the original folder first. An uncertain
+  file is never adopted based on its name, overwritten or deleted during recovery.
+  Both the history limit and Clear finished protect recovery cards and their playlist
+  siblings. Removing a card or playlist explicitly discards its recovery information.
+  Starting a separate job does not reuse previous receipts.
+- Retry tests use temporary synthetic files and fake provider callbacks. The Android
+  queue serialization checks use synthetic URIs and JSON. Actual device storage,
+  cloud provider behavior and abrupt process termination remain unverified.
 - Pull requests to `main` use the read-only `verify-pr.yml` workflow to run
   `testReleaseUnitTest`, `lintRelease` and `compileDebugAndroidTestKotlin`. It does not
   sign or publish a release. Device tests remain separate.

@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -694,6 +695,42 @@ private fun buildHomeRows(jobs: List<DownloadJob>, expanded: Set<String>): List<
 }
 
 @Composable
+private fun RetryButton(
+    label: String,
+    needsCheck: Boolean,
+    unconfirmed: String? = null,
+    retry: (Boolean) -> Unit,
+) {
+    var confirm by remember(needsCheck, unconfirmed) { mutableStateOf(false) }
+    IconButton(onClick = { if (needsCheck || unconfirmed != null) confirm = true else retry(false) }) {
+        Icon(Icons.Filled.Refresh, contentDescription = label)
+    }
+    if (confirm) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text(if (unconfirmed == null) "Check saved files and retry?" else "Check the folder first") },
+            text = {
+                Text(buildString {
+                    if (unconfirmed != null) {
+                        append("Saving “$unconfirmed” was interrupted. It may already exist. ")
+                        append("Check the original folder. Cancel if you found the file or are unsure.\n\n")
+                    }
+                    append("Retry fetches the set again and reads previous saves to check their size and SHA-256. ")
+                    append("Cloud folders may use mobile data. Matching files stay in place. ")
+                    append("New files go to your current save folder.")
+                })
+            },
+            confirmButton = {
+                TextButton(onClick = { confirm = false; retry(true) }) {
+                    Text(if (unconfirmed == null) "Check and retry" else "File missing. Retry")
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
 private fun PlaylistCard(
     jobs: List<DownloadJob>,
     expanded: Boolean,
@@ -705,6 +742,7 @@ private fun PlaylistCard(
     val total = jobs.size
     val completed = jobs.count { it.status == JobStatus.COMPLETED }
     val failed = jobs.count { it.status == JobStatus.FAILED }
+    val retryable = jobs.filter { it.canRetry && it.unconfirmedOutput == null }
     val cancelled = jobs.count { it.status == JobStatus.CANCELLED }
     val active = jobs.filter { it.isActive }
     val lead = active.firstOrNull()
@@ -817,13 +855,16 @@ private fun PlaylistCard(
                         Icon(Icons.Outlined.Delete, contentDescription = "Remove playlist")
                     }
                 }
-                if (failed + cancelled > 0) {
-                    IconButton(onClick = { Downloads.retryFailedPlaylist(context, playlistId) }) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Retry failed items")
+                if (retryable.isNotEmpty()) {
+                    RetryButton("Retry failed items", retryable.any { it.outputUris.isNotEmpty() }) {
+                        Downloads.retryFailedPlaylist(context, playlistId, verifySaved = it)
                     }
                 }
             }
 
+            if (jobs.any { it.canRetry && it.unconfirmedOutput != null }) {
+                Text("Show items to review interrupted saves individually.", style = MaterialTheme.typography.bodySmall)
+            }
             if (!allTerminal) {
                 Spacer(Modifier.height(8.dp))
                 if (overall > 0f) {
@@ -1044,9 +1085,9 @@ private fun JobCard(job: DownloadJob) {
                         Icon(Icons.Outlined.Delete, contentDescription = "Remove")
                     }
                 }
-                if (job.status == JobStatus.FAILED || job.status == JobStatus.CANCELLED) {
-                    IconButton(onClick = { Downloads.retry(context, job.id) }) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Retry")
+                if (job.canRetry) {
+                    RetryButton("Retry", job.outputUris.isNotEmpty(), job.unconfirmedOutput) {
+                        Downloads.retry(context, job.id, verifySaved = it, checkedOutput = job.unconfirmedOutput)
                     }
                 }
             }
@@ -1080,9 +1121,9 @@ private fun JobCard(job: DownloadJob) {
 
             if (job.isTerminal && job.outputUris.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
-                if (failed) {
+                if (job.canRetry) {
                     Text(
-                        "Retry saves the entire set again and may duplicate files. Keep any checksums you need first.",
+                        "Retry verifies earlier saves before writing missing files. Keep this card for recovery.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }

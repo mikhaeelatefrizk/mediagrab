@@ -2,20 +2,21 @@ package com.mikhaeel.mediagrab.download
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.util.Log
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import com.mikhaeel.mediagrab.core.Connectivity
 import com.mikhaeel.mediagrab.core.Diagnostics
 import com.mikhaeel.mediagrab.core.DownloadHistory
 import com.mikhaeel.mediagrab.core.FailureKind
 import com.mikhaeel.mediagrab.core.Failures
-import com.mikhaeel.mediagrab.core.FileReceipt
 import com.mikhaeel.mediagrab.core.JobStore
 import com.mikhaeel.mediagrab.core.MediaStoreWriter
 import com.mikhaeel.mediagrab.core.Notifications
 import com.mikhaeel.mediagrab.core.Naming
+import com.mikhaeel.mediagrab.core.SaveBatch
 import com.mikhaeel.mediagrab.core.SaveIntegrity
+import com.mikhaeel.mediagrab.core.SavedFile
 import com.mikhaeel.mediagrab.core.Settings
 import com.mikhaeel.mediagrab.core.TrackedPlaylists
 import com.mikhaeel.mediagrab.engine.DownloadSpec
@@ -42,6 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -518,13 +520,10 @@ object Downloads {
     }
 
     /** Re-queues failed or cancelled entries of a playlist, leaving successful ones alone. */
-    fun retryFailedPlaylist(context: Context, playlistId: String) {
+    fun retryFailedPlaylist(context: Context, playlistId: String, verifySaved: Boolean = false) {
         _jobs.value
-            .filter {
-                it.playlistId == playlistId &&
-                    (it.status == JobStatus.FAILED || it.status == JobStatus.CANCELLED)
-            }
-            .forEach { retry(context, it.id) }
+            .filter { it.playlistId == playlistId && it.canRetry && it.unconfirmedOutput == null }
+            .forEach { retry(context, it.id, verifySaved) }
     }
 
     /** Removes an entire playlist group, cancelling anything still in flight. */
@@ -542,11 +541,11 @@ object Downloads {
     }
 
     /** Re-runs a failed or cancelled job in place - one card, not a duplicate. */
-    fun retry(context: Context, id: String) {
+    fun retry(context: Context, id: String, verifySaved: Boolean = false, checkedOutput: String? = null) {
         val app = context.applicationContext
         appContext = app
         val job = _jobs.value.firstOrNull { it.id == id } ?: return
-        if (!job.isTerminal) return
+        if (!job.canRetry) return
 
         // Register the new worker, re-queue the job and release its playlist's notified mark
         // as one transition under notifyLock. That way a sibling entry finishing at the same
@@ -560,6 +559,9 @@ object Downloads {
         startNetworkObserver(app)
         val worker = synchronized(notifyLock) {
             val w = synchronized(queueLock) {
+                // A second tap must not replace a worker that already started.
+                val latest = _jobs.value.firstOrNull { it.id == id } ?: return
+                if (!latest.permitsRetry(verifySaved, checkedOutput)) return
                 val pausedNow = _paused.value
                 _jobs.update { list ->
                     list.map {
@@ -570,9 +572,7 @@ object Downloads {
                             attempts = 0,
                             resumeAt = 0L,
                             error = null,
-                            outputUris = emptyList(),
-                            outputNames = emptyList(),
-                            receipts = emptyMap(),
+                            // Keep all saved outputs reachable even if fetching fails or is cancelled.
                             log = emptyList(),
                         ) else it
                     }
@@ -596,19 +596,12 @@ object Downloads {
     }
 
     /**
-     * Drops finished single jobs and finished playlists. A playlist that still has active
-     * entries keeps its completed entries too: they are the "saved" half of its total and
-     * the files offered by "Open" / "Share all", so dropping them mid-run would make the
-     * card claim "2 of 2 saved" on a 100-item playlist and lose the earlier files.
+     * Drop only routine history. Active or recoverable playlists keep completed siblings
+     * so that totals, Open and Share all still refer to the complete group.
      */
     fun clearFinished() {
         synchronized(notifyLock) {
-            _jobs.update { list ->
-                val activePlaylists = list.filter { it.isActive }.mapNotNull { it.playlistId }.toSet()
-                list.filter { job ->
-                    !job.isTerminal || (job.playlistId != null && job.playlistId in activePlaylists)
-                }
-            }
+            _jobs.update { it.retainQueue(historyLimit = 0) }
             notifiedPlaylists.retainAll(_jobs.value.mapNotNull { it.playlistId }.toSet())
         }
         persist()
@@ -999,35 +992,66 @@ object Downloads {
         // status update leaves it SAVING forever.
         val beganSaving = synchronized(queueLock) {
             mutateIfLive(id, owner) {
-                it.copy(status = JobStatus.SAVING, statusLine = "Saving to your library", progress = 100f)
+                val line = if (it.outputUris.isEmpty()) "Saving to your library" else "Checking saved files"
+                it.copy(status = JobStatus.SAVING, statusLine = line, progress = 100f)
             }
         }
         if (!beganSaving) return
         persist()
         val job = _jobs.value.firstOrNull { it.id == id } ?: return
 
-        val uris = mutableListOf<Uri>()
-        val names = mutableListOf<String>()
-        val receipts = mutableMapOf<String, FileReceipt>()
         var saveError: String? = null
-        for (file in files) {
-            MediaStoreWriter.publish(context, file, job.spec.mode, job.playlistTitle)
-                .onSuccess {
-                    // A provider can return a previously allocated URI. Only the last write
-                    // applies to that destination and the set must remain incomplete.
-                    if (receipts.put(it.uri.toString(), it.receipt) == null) {
-                        uris.add(it.uri)
-                        names.add(it.displayName)
-                    } else {
-                        names[uris.indexOf(it.uri)] = it.displayName
+        val outputs = try {
+            SaveBatch.save(
+                files = files,
+                previousUris = job.outputUris.map { it.toString() },
+                previousNames = job.outputNames,
+                receipts = job.receipts,
+                previousCount = job.expectedOutputCount,
+                open = { address ->
+                    val uri = address.toUri()
+                    if (uri.scheme == "content") context.contentResolver.openInputStream(uri) else null
+                },
+                checkCancellation = { owner.ensureActive() },
+                publish = { file, reserved, expected ->
+                    val output = MediaStoreWriter.publish(
+                        context, file, job.spec.mode, job.playlistTitle, reserved, expected,
+                    ).getOrThrow()
+                    SavedFile(output.uri.toString(), output.displayName, output.receipt)
+                },
+                checkpoint = { saved, pendingName ->
+                    val updated = mutateIfLive(id, owner) { current ->
+                        current.copy(
+                            outputUris = saved.map { it.uri.toUri() },
+                            outputNames = saved.map { it.name },
+                            receipts = saved.associate { it.uri to it.receipt },
+                            expectedOutputCount = files.size.takeIf { saved.isNotEmpty() },
+                            unconfirmedOutput = pendingName,
+                            statusLine = "${saved.size} of ${files.size} files saved",
+                        )
                     }
-                }
-                .onFailure { e ->
-                    saveError = e.message ?: "Could not save ${file.name}"
-                    appendLog(id, owner, "save failed: ${e.message}")
-                }
+                    if (!updated) throw CancellationException("superseded")
+                    if (!JobStore.checkpoint(context) { _jobs.value }) {
+                        throw IOException("Could not confirm the save record. Check storage space and the folder.")
+                    }
+                },
+                onFailure = { message ->
+                    saveError = message
+                    appendLog(id, owner, "save failed: $message")
+                },
+            )
+        } catch (error: IOException) {
+            val stopped = mutateIfLive(id, owner) {
+                it.copy(status = JobStatus.FAILED, statusLine = "Retry stopped", error = error.message)
+            }
+            persist()
+            if (stopped) notifyDone(context, id)
+            return
         }
 
+        val uris = outputs.map { it.uri.toUri() }
+        val names = outputs.map { it.name }
+        val receipts = outputs.associate { it.uri to it.receipt }
         if (uris.isEmpty()) {
             fail(context, id, FailureKind.PERMANENT, saveError ?: "Could not save the download", owner)
             return
@@ -1053,7 +1077,9 @@ object Downloads {
                 title = displayTitle,
                 titleIsPlaceholder = false,
                 status = if (complete) JobStatus.COMPLETED else JobStatus.FAILED,
-                statusLine = run {
+                statusLine = if (job.outputUris.isNotEmpty()) {
+                    "${uris.size} of ${files.size} saved · ${job.outputUris.size} verified and reused"
+                } else run {
                     val dest = Settings.outputFolderLabel.value
                         ?: job.playlistTitle?.takeIf { it.isNotBlank() }?.let { Naming.folderName(it) }
                             ?.let { "${MediaStoreWriter.ALBUM}/$it" }
@@ -1064,6 +1090,8 @@ object Downloads {
                 outputUris = uris,
                 outputNames = names,
                 receipts = receipts,
+                expectedOutputCount = files.size,
+                unconfirmedOutput = null,
                 error = if (complete) null else "${receipts.size} of ${files.size} files saved. " +
                     (saveError ?: "The folder reused a destination."),
             )
@@ -1213,7 +1241,7 @@ object Downloads {
     }
 
     private fun persist() {
-        appContext?.let { JobStore.save(it, _jobs.value) }
+        appContext?.let { JobStore.save(it) { _jobs.value } }
     }
 
     private fun progressLabel(percent: Float, eta: Long): String {

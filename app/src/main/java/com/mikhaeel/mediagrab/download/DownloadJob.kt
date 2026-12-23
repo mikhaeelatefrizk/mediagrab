@@ -44,8 +44,23 @@ data class DownloadJob(
     val titleIsPlaceholder: Boolean = false,
     /** Keyed by the destination URI. Empty for jobs saved before receipts were supported. */
     val receipts: Map<String, FileReceipt> = emptyMap(),
+    /** Total expected in this set. Older partial jobs lack a recorded count. */
+    val expectedOutputCount: Int? = null,
+    /** Set before a provider call. Only the individual card can resolve an interrupted write. */
+    val unconfirmedOutput: String? = null,
 ) {
     val isPlaylistEntry: Boolean get() = playlistId != null
+
+    val canRetry: Boolean get() = status == JobStatus.FAILED || status == JobStatus.CANCELLED
+
+    internal val needsRecovery: Boolean
+        get() = unconfirmedOutput != null || (canRetry && (
+            outputUris.isNotEmpty() || receipts.isNotEmpty() || outputNames.isNotEmpty() || expectedOutputCount != null
+        ))
+
+    internal fun permitsRetry(verifySaved: Boolean, checkedOutput: String?) =
+        canRetry && checkedOutput == unconfirmedOutput &&
+            (verifySaved || (outputUris.isEmpty() && unconfirmedOutput == null))
 
     val isTerminal: Boolean
         get() = status == JobStatus.COMPLETED || status == JobStatus.FAILED || status == JobStatus.CANCELLED
@@ -57,4 +72,21 @@ data class DownloadJob(
     val isActive: Boolean
         get() = status == JobStatus.RUNNING || status == JobStatus.SAVING ||
             status == JobStatus.QUEUED || status == JobStatus.WAITING
+}
+
+/** Newest last. The limit applies only to ordinary history, never unfinished work or its playlist. */
+internal fun List<DownloadJob>.retainQueue(historyLimit: Int): List<DownloadJob> {
+    require(historyLimit >= 0)
+    val protectedPlaylists = asSequence()
+        .filter { it.isActive || it.needsRecovery }
+        .mapNotNull { it.playlistId }
+        .toSet()
+    var remaining = historyLimit
+    return asReversed().filter { job ->
+        when {
+            job.isActive || job.needsRecovery || job.playlistId in protectedPlaylists -> true
+            remaining == 0 -> false
+            else -> { remaining--; true }
+        }
+    }.asReversed()
 }

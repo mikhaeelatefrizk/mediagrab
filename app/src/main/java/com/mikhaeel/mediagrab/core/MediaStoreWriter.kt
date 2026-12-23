@@ -35,6 +35,8 @@ object MediaStoreWriter {
         file: File,
         mode: MediaMode,
         playlistTitle: String? = null,
+        reserved: Set<String> = emptySet(),
+        expectedReceipt: FileReceipt? = null,
     ): Result<Published> = runCatching {
         val mime = mimeOf(file)
         val kind = classify(mime, mode)
@@ -44,9 +46,9 @@ object MediaStoreWriter {
 
         val tree = Settings.outputTreeUri.value
         if (!tree.isNullOrBlank()) {
-            publishToTree(context, tree.toUri(), file, mime, folder)
+            publishToTree(context, tree.toUri(), file, mime, folder, reserved, expectedReceipt)
         } else {
-            publishToMediaStore(context, file, mime, kind, folder)
+            publishToMediaStore(context, file, mime, kind, folder, reserved, expectedReceipt)
         }
     }
 
@@ -56,6 +58,8 @@ object MediaStoreWriter {
         mime: String,
         kind: Kind,
         folder: String?,
+        reserved: Set<String>,
+        expectedReceipt: FileReceipt?,
     ): Published {
         val collection = when (kind) {
             Kind.VIDEO -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -89,12 +93,14 @@ object MediaStoreWriter {
         val resolver = context.contentResolver
         val uri = resolver.insert(collection, values)
             ?: error("MediaStore refused to create an entry for ${file.name}")
+        SaveBatch.requireNewDestination(uri.toString(), reserved)
 
         val receipt = try {
             SaveIntegrity.copy(
                 expectedBytes = file.length(),
                 input = { file.inputStream() },
                 output = { resolver.openOutputStream(uri, "w") },
+                expectedReceipt = expectedReceipt,
                 publish = {
                     resolver.update(
                         uri,
@@ -105,7 +111,7 @@ object MediaStoreWriter {
                 },
             )
         } catch (e: Exception) {
-            runCatching { resolver.delete(uri, null, null) }
+            if (runCatching { resolver.delete(uri, null, null) }.getOrNull() != 1) throw SaveBatch.UnconfirmedWrite()
             throw e
         }
 
@@ -124,6 +130,8 @@ object MediaStoreWriter {
         file: File,
         mime: String,
         folder: String?,
+        reserved: Set<String>,
+        expectedReceipt: FileReceipt?,
     ): Published {
         val resolver = context.contentResolver
         val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }
@@ -150,15 +158,19 @@ object MediaStoreWriter {
         val docUri = runCatching {
             DocumentsContract.createDocument(resolver, parentUri, mime, file.name)
         }.getOrNull() ?: error("Could not create ${file.name} in the custom save location")
+        SaveBatch.requireNewDestination(docUri.toString(), reserved)
 
         val receipt = try {
             SaveIntegrity.copy(
                 expectedBytes = file.length(),
                 input = { file.inputStream() },
                 output = { resolver.openOutputStream(docUri, "w") },
+                expectedReceipt = expectedReceipt,
             )
         } catch (e: Exception) {
-            runCatching { DocumentsContract.deleteDocument(resolver, docUri) }
+            if (runCatching { DocumentsContract.deleteDocument(resolver, docUri) }.getOrNull() != true) {
+                throw SaveBatch.UnconfirmedWrite()
+            }
             throw e
         }
 

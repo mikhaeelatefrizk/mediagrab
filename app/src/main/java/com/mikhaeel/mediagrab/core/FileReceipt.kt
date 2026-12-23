@@ -25,6 +25,7 @@ internal object SaveIntegrity {
         expectedBytes: Long,
         input: () -> InputStream,
         output: () -> OutputStream?,
+        expectedReceipt: FileReceipt? = null,
         publish: (() -> Int)? = null,
     ): FileReceipt {
         if (expectedBytes <= 0L) throw IOException("The source file is empty or unavailable.")
@@ -32,9 +33,20 @@ internal object SaveIntegrity {
             val target = output() ?: throw IOException("Could not open the destination.")
             target.use { fingerprint(source, expectedBytes, it) {} }
         } ?: throw IOException("The file size changed while saving.")
+        if (expectedReceipt != null && expectedReceipt != receipt) {
+            throw IOException("The file changed after the retry check.")
+        }
         if (publish != null && publish() != 1) throw IOException("Android could not publish the saved file.")
         return receipt
     }
+
+    /** Use the same bounded read for a retry candidate without opening a destination. */
+    fun measure(source: InputStream, expectedBytes: Long, checkCancellation: () -> Unit): FileReceipt =
+        source.use {
+            if (expectedBytes <= 0L) throw IOException("Empty retry candidate.")
+            fingerprint(it, expectedBytes, null, checkCancellation)
+                ?: throw IOException("The file size changed during the retry check.")
+        }
 
     /** A cloud-backed picker can use data. Only read it after an explicit user request. */
     fun check(
