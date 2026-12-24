@@ -333,7 +333,10 @@ Add `--details` to see local filenames and checksums grouped by content. Keep th
 output private. If saving a report, put it outside both folders. Use regular files
 only, with no subfolders, links or shortcuts to cloud storage. The checker refuses
 unreadable or malformed receipts, an empty receipt set, file aliases and detectable
-changes during the check. It cannot lock the collection or distinguish identical
+changes during the check. It reopens each item at the end to check its metadata
+without hashing the content twice. A short receipt read or lost access makes the
+check incomplete. Pause sync and other writers before checking. Some filesystems
+can hide changes, and the checker cannot lock the collection or distinguish identical
 copies by origin. Keep an independent inventory and trusted receipts. If a file and
 its receipt are both omitted, the remaining collection can still match.
 
