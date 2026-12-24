@@ -308,6 +308,35 @@ Active jobs, partial saves, interrupted writes and their playlists stay outside 
 **Clear finished** keeps them too. Removing an individual card or playlist explicitly
 discards its recovery information.
 
+### Verify a collection offline on a computer
+
+Use [the desktop checker](scripts/verify_receipts.py) with Python 3.10 or later.
+It needs no extra packages. Copy the original check receipts into one local folder
+and the saved files into another. Use one receipt per intended copy. Close anything
+editing these files and avoid cloud or network folders. From the repository root, run
+
+```sh
+python -B scripts/verify_receipts.py "./receipts" "./saved-files"
+```
+
+The checker reads every file, including hidden files, in the two folders. It matches
+SHA-256 and byte count regardless of name or order. Two receipts for identical bytes
+require two distinct copies. The JSON report gives counts and an exit status.
+
+| Result | Meaning |
+| --- | --- |
+| `MATCH` (0) | Every supplied receipt has a matching copy and there are no extras. |
+| `DIFFERENT` (1) | A copy is missing or unexpected. A changed file can count as both. |
+| `INCOMPLETE` (2) | No reliable result. Check the reported side and reason before retrying. |
+
+Add `--details` to see local filenames and checksums grouped by content. Keep that
+output private. If saving a report, put it outside both folders. Use regular files
+only, with no subfolders, links or shortcuts to cloud storage. The checker refuses
+unreadable or malformed receipts, an empty receipt set, file aliases and detectable
+changes during the check. It cannot lock the collection or distinguish identical
+copies by origin. Keep an independent inventory and trusted receipts. If a file and
+its receipt are both omitted, the remaining collection can still match.
+
 ### Recovering an incomplete save
 
 Keep the failed card. **Open**, **Share** and **File checks** remain available for the
