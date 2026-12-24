@@ -6,7 +6,11 @@
   64-bit size, lowercase digest, UTC date with 0, 3, 6 or 9 fractional digits). It
   streams files in 1 MiB blocks and retains metadata per entry. It compares directory
   snapshots and open file identities. On Windows, compare change times only within
-  the same metadata API because handle and path timestamps can differ. The report
+  the same metadata API because handle and path timestamps can differ. Reopen each
+  item for a final handle comparison. A same-size rewrite preserving modification time
+  can leave a path snapshot unchanged while the handle reports a newer change time.
+  The receipt read must also cover the exact recorded file length, even when a prefix
+  alone would parse. These checks cannot guarantee an atomic snapshot. The report
   omits filenames and digests unless explicitly requested. Receipts remain unsigned.
   Run `python -B -m unittest discover -s scripts -p test_verify_receipts.py` for
   synthetic checks independent of Android storage, the document picker and devices.

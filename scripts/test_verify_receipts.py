@@ -160,6 +160,21 @@ class CollectionTest(unittest.TestCase):
         self.assertNotIn("entry", self.run_check("INCOMPLETE"))
         self.assertEqual(self.run_check("INCOMPLETE", details=True)["entry"], self.receipt.name)
 
+    def test_short_receipt_read_cannot_hide_invalid_trailing_data(self):
+        prefix = self.receipt.read_bytes()
+        self.receipt.write_bytes(prefix + b"{}")
+        fdopen = os.fdopen
+
+        def truncated(fd, mode):
+            stream = fdopen(fd, mode)
+            if os.fstat(fd).st_size == len(prefix) + 2:
+                read = stream.read
+                stream.read = lambda size: read(min(size, len(prefix)))
+            return stream
+
+        with patch.object(os, "fdopen", truncated):
+            self.assertEqual(self.run_check("INCOMPLETE")["side"], "receipts")
+
     def test_symlink_or_linked_ancestor_is_refused_before_reading(self):
         # Windows can restrict creation of real symlinks. Simulate only the metadata.
         lstat = Path.lstat
@@ -198,6 +213,45 @@ class CollectionTest(unittest.TestCase):
 
         with patch.object(checker, "file_key", side_effect=replace_receipt):
             self.assertEqual(self.run_check("INCOMPLETE")["side"], "receipts")
+
+    def test_handle_change_after_read_with_unchanged_path_metadata(self):
+        # A timestamp-preserving copy can leave the same file ID, size and mtime.
+        # On Windows the path may still expose creation time while the open handle
+        # is the only source that reports the change. Exercise both sides of the join.
+        (self.receipts / "z.json").write_bytes(self.receipt.read_bytes())
+        (self.files / "z").write_bytes(b"abc")
+        fstat = os.fstat
+        for side, target in (("receipts", self.receipt), ("files", self.copy)):
+            with self.subTest(side=side):
+                identity = checker.signature(target.stat())[:2]
+
+                def metadata(fd):
+                    info = fstat(fd)
+                    if reads.call_count >= 2 and checker.signature(info)[:2] == identity:
+                        return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                                               st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                                               st_ctime_ns=info.st_ctime_ns + 1_000_000)
+                    return info
+
+                with (patch.object(checker, "file_key", wraps=checker.file_key) as reads,
+                      patch.object(os, "fstat", metadata)):
+                    result = self.run_check("INCOMPLETE")
+                self.assertEqual(result["side"], side)
+                self.assertEqual(reads.call_count, 2)
+
+    def test_final_read_permission_loss_does_not_report_match(self):
+        opener = os.open
+        seen = []
+
+        def unavailable(path, flags):
+            if path == self.copy:
+                seen.append(path)
+                if len(seen) == 2:
+                    raise PermissionError("private-name")
+            return opener(path, flags)
+
+        with patch.object(os, "open", unavailable):
+            self.assertEqual(self.run_check("INCOMPLETE")["side"], "files")
 
     def test_detect_growth_during_read_or_a_short_read(self):
         for size in (2, 4):

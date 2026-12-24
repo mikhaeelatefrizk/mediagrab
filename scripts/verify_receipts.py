@@ -98,7 +98,7 @@ def checked_open(path, expected, side):
             if (not stat.S_ISREG(info.st_mode) or opened[:4] != expected[:4]
                     or signature(path.lstat()) != expected):
                 raise Incomplete("File changed before reading", side, path.name)
-            yield source
+            yield source, opened
             if signature(os.fstat(source.fileno())) != opened:
                 raise Incomplete("File changed during reading", side, path.name)
     except OSError:
@@ -127,25 +127,37 @@ def verify(receipts, files, details=False):
     if not initial["receipts"][1]:
         raise Incomplete("No receipts found", "receipts")
 
-    seen = set()
+    opened_by_id = {}
     groups = defaultdict(lambda: {"receipts": [], "files": []})
     for side, folder in roots.items():
         for name, info in sorted(initial[side][1].items()):
             identity = info[:2]
-            if identity in seen:
+            if identity in opened_by_id:
                 raise Incomplete("One file appears more than once through aliases", side, name)
-            seen.add(identity)
-            with checked_open(folder / name, info, side) as source:
+            with checked_open(folder / name, info, side) as (source, opened):
+                opened_by_id[identity] = opened
                 if side == "receipts":
                     try:
-                        key = receipt_key(source.read(MAX_RECEIPT + 1))
+                        raw = source.read(MAX_RECEIPT + 1)
+                        # A short read could end exactly at an otherwise valid JSON object.
+                        if len(raw) != info[2]:
+                            raise ValueError("Incomplete receipt")
+                        key = receipt_key(raw)
                     except (ValueError, RecursionError):
                         raise Incomplete("Invalid MediaGrab receipt", side, name) from None
                 else:
                     key = file_key(source, info[2])
             groups[key][side].append(name)
 
-    # A previous item could have changed while we were reading a later one.
+    # A timestamp-preserving write to an earlier file may change only the
+    # handle's change time on Windows. Reopen one at a time, without rehashing.
+    for side, folder in roots.items():
+        for name, info in initial[side][1].items():
+            with checked_open(folder / name, info, side) as (_, current):
+                if current != opened_by_id[info[:2]]:
+                    raise Incomplete("File changed after reading", side, name)
+
+    # Also catch added or removed entries during either pass.
     for side, folder in roots.items():
         if initial[side] != snapshot(folder, side):
             raise Incomplete("Folder contents changed during verification", side)
