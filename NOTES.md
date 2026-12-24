@@ -1,6 +1,15 @@
 # NOTES — MediaGrab (public GitHub repo + self-update)
 
 ## Decisions
+- The optional desktop inventory binds a known complete collection before transfer.
+  Version 1 hashes the sorted sequence of raw receipt SHA-256 values and, separately,
+  sorted file SHA-256 values each followed by the file size in eight big-endian bytes.
+  Hashes use the 32-byte binary form and duplicate records remain repeated.
+  Creation follows the final metadata pass and a full match. It uses exclusive
+  creation and read-back outside both folders. Comparison checks the original
+  inventory before and after scanning. Its canonical JSON checksum detects damage,
+  but anyone able to replace the inventory can generate another. The unpinned
+  command still checks only the supplied pairs and writes no files.
 - Desktop collection verification is separate from the phone. `scripts/verify_receipts.py`
   accepts the three-field Android receipt (UTF-8 JSON, at most 4 KiB, positive signed
   64-bit size, lowercase digest, UTC date with 0, 3, 6 or 9 fractional digits). It

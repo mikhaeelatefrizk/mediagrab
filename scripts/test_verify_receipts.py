@@ -37,9 +37,10 @@ class CollectionTest(unittest.TestCase):
         self.receipt.write_bytes(json.dumps(ABC).encode())
         self.copy = self.files / "renamed.data"
         self.copy.write_bytes(b"abc")
+        self.inventory = root / "private-inventory.json"
 
-    def run_check(self, status, *, details=False):
-        args = [str(self.receipts), str(self.files)]
+    def run_check(self, status, *options, details=False):
+        args = [str(self.receipts), str(self.files), *map(str, options)]
         if details:
             args.append("--details")
         output = io.StringIO()
@@ -48,6 +49,7 @@ class CollectionTest(unittest.TestCase):
         text = output.getvalue()
         self.assertNotIn("private-receipts", text)
         self.assertNotIn("private-files", text)
+        self.assertNotIn("private-inventory", text)
         if not details:
             for sensitive in ("private-name", "renamed", "sha256", ABC["sha256"], "checkedAtUtc"):
                 self.assertNotIn(sensitive, text)
@@ -93,6 +95,118 @@ class CollectionTest(unittest.TestCase):
         extra.write_bytes(b"abc")
         self.assertEqual(self.run_check("MATCH")["matched"], 2)
         self.assertEqual(len(self.run_check("MATCH", details=True)["groups"]), 1)
+
+    def test_inventory_preserves_multiplicity_without_disclosing_names_or_individual_digests(self):
+        raw = self.receipt.read_bytes()
+        (self.receipts / "another").write_bytes(raw)
+        (self.files / "another").write_bytes(b"abc")
+        result = self.run_check("MATCH", "--save-inventory", self.inventory)
+        self.assertTrue(result["inventory_saved"])
+        # Independent v1 encoding, including both occurrences of each record.
+        body = dict(format="mediagrab-collection-v1", pairs=2,
+                    receipts=hashlib.sha256(hashlib.sha256(raw).digest() * 2).hexdigest(),
+                    files=hashlib.sha256((bytes.fromhex(ABC["sha256"]) + (3).to_bytes(8, "big")) * 2).hexdigest())
+        body["checksum"] = hashlib.sha256(json.dumps(body, separators=(",", ":")).encode()).hexdigest()
+        self.assertEqual(self.inventory.read_bytes(), json.dumps(body, separators=(",", ":")).encode() + b"\n")
+        self.receipt.rename(self.receipts / "new-name")
+        self.copy.rename(self.files / "new-name")
+        saved = self.run_check("MATCH", "--against", self.inventory, details=True)
+        self.assertEqual(saved["inventory"], dict(pairs=2, receipts_match=True, files_match=True))
+        (self.receipts / "another").unlink()
+        (self.files / "another").unlink()
+        self.assertNotIn("inventory", self.run_check("MATCH"))
+        result = self.run_check("DIFFERENT", "--against", self.inventory)
+        self.assertEqual(result["matched"], 1)
+        self.assertEqual(result["inventory"], dict(pairs=2, receipts_match=False, files_match=False))
+
+    def test_same_count_replacement_receipt_edits_and_file_changes_are_distinct(self):
+        self.run_check("MATCH", "--save-inventory", self.inventory)
+        original = self.receipt.read_bytes()
+        self.receipt.write_bytes(json.dumps(dict(ABC, checkedAtUtc="2025-01-05T00:00:00Z")).encode())
+        self.run_check("MATCH")
+        result = self.run_check("DIFFERENT", "--against", self.inventory)
+        self.assertEqual(result["inventory"], dict(pairs=1, receipts_match=False, files_match=True))
+        self.receipt.write_bytes(original)
+        self.copy.write_bytes(b"xyz")
+        result = self.run_check("DIFFERENT", "--against", self.inventory)
+        self.assertEqual(result["inventory"], dict(pairs=1, receipts_match=True, files_match=False))
+        self.receipt.write_bytes(json.dumps(dict(ABC, sha256=hashlib.sha256(b"xyz").hexdigest())).encode())
+        self.run_check("MATCH")
+        result = self.run_check("DIFFERENT", "--against", self.inventory)
+        self.assertEqual(result["inventory"], dict(pairs=1, receipts_match=False, files_match=False))
+
+    def test_inventory_requires_a_complete_match_and_a_new_separate_file(self):
+        self.copy.write_bytes(b"xyz")
+        self.assertFalse(self.run_check("DIFFERENT", "--save-inventory", self.inventory)["inventory_saved"])
+        self.assertFalse(self.inventory.exists())
+        self.copy.write_bytes(b"abc")
+        with patch.object(checker, "file_key", side_effect=PermissionError("private-name")):
+            self.run_check("INCOMPLETE", "--save-inventory", self.inventory)
+        self.assertFalse(self.inventory.exists())
+        for target in (self.files / "new", self.receipts / "new"):
+            self.assertEqual(self.run_check("INCOMPLETE", "--save-inventory", target)["side"], "inventory")
+            self.assertFalse(target.exists())
+        self.run_check("INCOMPLETE", "--against", self.inventory)
+        self.inventory.write_bytes(b"existing data")
+        self.run_check("INCOMPLETE", "--save-inventory", self.inventory)
+        self.assertEqual(self.inventory.read_bytes(), b"existing data")
+        self.receipt.write_bytes(b"bad")
+        other = self.inventory.with_suffix(".new")
+        self.run_check("INCOMPLETE", "--save-inventory", other)
+        self.assertFalse(other.exists())
+
+    def test_inventory_reader_rejects_malformed_changed_and_linked_copies(self):
+        self.run_check("MATCH", "--save-inventory", self.inventory)
+        raw = self.inventory.read_bytes()
+        for broken in (raw + b" ", raw[:-1], raw + raw, b'{"pairs":1,' + raw[1:],
+                       raw.replace(b"v1", b"v2"), raw.replace(b'"pairs":1', b'"pairs":true'),
+                       raw.replace(b'"pairs":1', b'"pairs":2'), b"x" * 4097, b"\xff", b"[]"):
+            self.inventory.write_bytes(broken)
+            self.assertEqual(self.run_check("INCOMPLETE", "--against", self.inventory)["side"], "inventory")
+        self.inventory.write_bytes(raw)
+        alias = self.inventory.with_suffix(".alias")
+        os.link(self.inventory, alias)
+        self.run_check("INCOMPLETE", "--against", self.inventory)
+        alias.unlink()
+        original = checker.file_key
+
+        def change_while_reading(stream, length):
+            self.inventory.write_bytes(b"changed")
+            return original(stream, length)
+
+        with patch.object(checker, "file_key", side_effect=change_while_reading):
+            self.assertEqual(self.run_check("INCOMPLETE", "--against", self.inventory)["side"], "inventory")
+
+    def test_inventory_refuses_linked_parent_and_unverified_write(self):
+        folder = self.inventory.parent / "separate"
+        folder.mkdir()
+        target = folder / self.inventory.name
+        lstat = Path.lstat
+
+        def metadata(path):
+            return SimpleNamespace(st_mode=stat.S_IFLNK) if path == folder else lstat(path)
+
+        with patch.object(Path, "lstat", metadata):
+            self.assertEqual(self.run_check("INCOMPLETE", "--save-inventory", target)["side"], "inventory")
+            self.assertFalse(target.exists())
+        with patch.object(checker, "read_inventory", return_value=({}, None)):
+            result = self.run_check("INCOMPLETE", "--save-inventory", target)
+            self.assertEqual(result["side"], "inventory")
+            self.assertNotIn("inventory_saved", result)
+
+    def test_inventory_reorders_large_files_and_repeated_receipts_without_rehashing_files(self):
+        payload = b"x" * (checker.BLOCK * 2 + 17)
+        second = dict(ABC, bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+        (self.receipts / "z").write_bytes(json.dumps(second).encode())
+        (self.files / "a").write_bytes(payload)
+        with patch.object(checker, "file_key", wraps=checker.file_key) as reads:
+            self.run_check("MATCH", "--save-inventory", self.inventory)
+            self.assertEqual(reads.call_count, 2)
+        self.receipt.rename(self.receipts / "zz")
+        self.copy.rename(self.files / "0")
+        self.run_check("MATCH", "--against", self.inventory)
+        entries = [hashlib.sha256(bytes([n % 256])).digest() for n in range(10000)]
+        self.assertEqual(checker.inventory_hash(entries[::-1]), hashlib.sha256(b"".join(sorted(entries))).hexdigest())
 
     def test_unlisted_hidden_file_is_counted(self):
         (self.files / ".extra").write_bytes(b"abc")

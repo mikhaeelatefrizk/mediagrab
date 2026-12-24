@@ -326,7 +326,7 @@ require two distinct copies. The JSON report gives counts and an exit status.
 | Result | Meaning |
 | --- | --- |
 | `MATCH` (0) | Every supplied receipt has a matching copy and there are no extras. |
-| `DIFFERENT` (1) | A copy is missing or unexpected. A changed file can count as both. |
+| `DIFFERENT` (1) | A copy is missing or unexpected, or the collection differs from a supplied inventory. A changed file can count as missing and unexpected. |
 | `INCOMPLETE` (2) | No reliable result. Check the reported side and reason before retrying. |
 
 Add `--details` to see local filenames and checksums grouped by content. Keep that
@@ -339,6 +339,32 @@ check incomplete. Pause sync and other writers before checking. Some filesystems
 can hide changes, and the checker cannot lock the collection or distinguish identical
 copies by origin. Keep an independent inventory and trusted receipts. If a file and
 its receipt are both omitted, the remaining collection can still match.
+
+#### Check for lost pairs after a transfer
+
+Before copying a known complete collection, save an inventory in a new local file
+outside both folders. Keep this small file separately, with your trusted records.
+After transfer, compare the destination folders to that original inventory.
+
+```sh
+python -B scripts/verify_receipts.py ./receipts ./saved-files --save-inventory ./baseline.json
+python -B scripts/verify_receipts.py ./copy/receipts ./copy/saved-files --against ./baseline.json
+```
+
+Creation requires a full match. Look for `"inventory_saved": true` after the checker
+reads the new file back. It never overwrites an existing file. If saving fails,
+keep the originals and retry with a new name.
+
+With `--against`, the usual counts describe the two folders you supplied. The
+`inventory` section adds the original pair count and separate `receipts_match` and
+`files_match` results. Losing both members of a pair can now give `DIFFERENT` even
+when the remaining files all match their receipts. An unreadable or damaged
+inventory gives `INCOMPLETE`.
+
+Renaming is fine. Keep receipts byte-for-byte, including timestamps and whitespace.
+The inventory contains a count and aggregate checksums, with no names or source
+addresses. It is unsigned. Protect it from replacement and only trust a baseline
+made before any loss. It cannot reconstruct missing files or prove authorship.
 
 ### Recovering an incomplete save
 
