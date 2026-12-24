@@ -1,0 +1,209 @@
+"""Offline regression checks. All inputs are disposable synthetic bytes."""
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import verify_receipts as checker
+
+
+ABC = {
+    "bytes": 3,
+    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "checkedAtUtc": "2024-02-29T01:02:03.123456789Z",
+}
+
+
+class CollectionTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.receipts = root / "private-receipts"
+        self.files = root / "private-files"
+        self.receipts.mkdir()
+        self.files.mkdir()
+        self.receipt = self.receipts / "private-name.json"
+        self.receipt.write_bytes(json.dumps(ABC).encode())
+        self.copy = self.files / "renamed.data"
+        self.copy.write_bytes(b"abc")
+
+    def run_check(self, status, *, details=False):
+        args = [str(self.receipts), str(self.files)]
+        if details:
+            args.append("--details")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = checker.main(args)
+        text = output.getvalue()
+        self.assertNotIn("private-receipts", text)
+        self.assertNotIn("private-files", text)
+        if not details:
+            for sensitive in ("private-name", "renamed", "sha256", ABC["sha256"], "checkedAtUtc"):
+                self.assertNotIn(sensitive, text)
+        result = json.loads(text)
+        self.assertEqual(result["status"], status, result)
+        self.assertEqual(code, {"MATCH": 0, "DIFFERENT": 1, "INCOMPLETE": 2}[status])
+        return result
+
+    def test_desktop_command_works_from_another_folder_without_packages(self):
+        command = [sys.executable, "-I", "-S", "-B", checker.__file__, self.receipts, self.files]
+        for data, status, expected in ((b"abc", "MATCH", 0), (b"abd", "DIFFERENT", 1),
+                                       (None, "INCOMPLETE", 2)):
+            if data is None:
+                self.receipt.write_bytes(b"{")
+            else:
+                self.copy.write_bytes(data)
+            run = subprocess.run(command, cwd=self.files, capture_output=True, timeout=10)
+            self.assertEqual(run.returncode, expected)
+            self.assertEqual(run.stderr, b"")
+            self.assertEqual(json.loads(run.stdout)["status"], status)
+
+    def test_renamed_reordered_multiblock_files(self):
+        raw = bytes(range(256)) * 8192 + b"end"
+        row = dict(ABC, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        (self.receipts / "z").write_bytes(json.dumps(row).encode())
+        (self.files / "001").write_bytes(raw)
+        self.assertEqual(self.run_check("MATCH")["matched"], 2)
+        self.assertEqual(self.run_check("MATCH", details=True)["groups"], [
+            dict(sha256=item["sha256"], bytes=item["bytes"], receipts=[a], files=[b])
+            for item, a, b in sorted([(row, "z", "001"), (ABC, self.receipt.name, self.copy.name)],
+                                     key=lambda v: v[0]["sha256"])
+        ])
+
+    def test_missing_duplicate_is_not_masked_by_unrelated_extra(self):
+        (self.receipts / "second.json").write_bytes(self.receipt.read_bytes())
+        self.assertEqual(self.run_check("DIFFERENT")["missing_copies"], 1)
+        extra = self.files / "extra"
+        extra.write_bytes(b"bad")
+        self.assertEqual(self.run_check("DIFFERENT"), {
+            "status": "DIFFERENT", "receipts": 2, "files": 2,
+            "matched": 1, "missing_copies": 1, "unexpected_files": 1,
+        })
+        extra.write_bytes(b"abc")
+        self.assertEqual(self.run_check("MATCH")["matched"], 2)
+        self.assertEqual(len(self.run_check("MATCH", details=True)["groups"]), 1)
+
+    def test_unlisted_hidden_file_is_counted(self):
+        (self.files / ".extra").write_bytes(b"abc")
+        self.assertEqual(self.run_check("DIFFERENT")["unexpected_files"], 1)
+
+    def test_wrong_size_wrong_bytes_and_missing_file(self):
+        for raw in (b"", b"ab", b"abcd", b"abd"):
+            with self.subTest(size=len(raw)):
+                self.copy.write_bytes(raw)
+                self.assertEqual(self.run_check("DIFFERENT")["matched"], 0)
+        self.copy.write_bytes(b"abc")
+        self.receipt.write_bytes(json.dumps(dict(ABC, bytes=4)).encode())
+        self.run_check("DIFFERENT")
+        self.copy.unlink()
+        self.assertEqual(self.run_check("DIFFERENT")["missing_copies"], 1)
+
+    def test_invalid_receipts_do_not_count_as_a_mismatch_or_a_match(self):
+        for key, values in {
+            "sha256": [ABC["sha256"].upper(), "g" * 64, None],
+            "bytes": [0, -1, 2**63, "3", 3.0, True],
+            "checkedAtUtc": ["2023-02-29T00:00:00Z", "2024-01-01T24:00:00Z", "2024-01-01",
+                             "2024-01-01T00:00:00.1Z", "2024-01-01T00:00:00+00:00", None],
+            "filename": ["private-name"],
+        }.items():
+            for value in values:
+                with self.subTest(field=key, value=value):
+                    self.receipt.write_bytes(json.dumps(dict(ABC, **{key: value})).encode())
+                    self.run_check("INCOMPLETE")
+        valid = json.dumps(ABC).encode()
+        repeated = b'{"by\\u0074es":4,' + valid[1:]
+        self.assertEqual(json.loads(repeated), ABC)
+        for raw in (b"", b"{", b"[]", b"{}", b"\xff", repeated, valid * 2, valid + b" " * 4096):
+            self.receipt.write_bytes(raw)
+            self.run_check("INCOMPLETE")
+
+    def test_valid_android_timestamp_precisions(self):
+        for fraction in ("", ".003", ".123456", ".012345678"):
+            stamp = "2024-02-29T12:34:56" + fraction + "Z"
+            self.receipt.write_bytes(json.dumps(dict(ABC, checkedAtUtc=stamp)).encode())
+            self.run_check("MATCH")
+
+    def test_cannot_verify_empty_or_overlapping_folders(self):
+        with self.assertRaises(checker.Incomplete):
+            checker.verify(self.files, self.files)
+        self.receipt.unlink()
+        self.copy.unlink()
+        self.run_check("INCOMPLETE")
+        self.files.rmdir()
+        self.run_check("INCOMPLETE")
+
+    def test_non_files_and_hard_links_do_not_count_as_distinct_copies(self):
+        (self.files / "nested").mkdir()
+        self.run_check("INCOMPLETE")
+        (self.files / "nested").rmdir()
+        (self.receipts / "another").write_bytes(self.receipt.read_bytes())
+        os.link(self.copy, self.files / "alias")
+        self.run_check("INCOMPLETE")
+
+    def test_read_error_omits_exception_details(self):
+        with patch.object(checker, "file_key", side_effect=PermissionError("private-name")):
+            self.assertEqual(self.run_check("INCOMPLETE")["side"], "files")
+
+    def test_unsafe_entry_is_named_only_on_request(self):
+        self.receipt.write_bytes(b"bad receipt")
+        self.assertNotIn("entry", self.run_check("INCOMPLETE"))
+        self.assertEqual(self.run_check("INCOMPLETE", details=True)["entry"], self.receipt.name)
+
+    def test_symlink_or_linked_ancestor_is_refused_before_reading(self):
+        # Windows can restrict creation of real symlinks. Simulate only the metadata.
+        lstat = Path.lstat
+        for target in (self.copy, self.files, self.files.parent):
+            def metadata(path):
+                if path == target:
+                    return SimpleNamespace(st_mode=stat.S_IFLNK)
+                return lstat(path)
+            with patch.object(Path, "lstat", metadata), patch.object(checker, "file_key") as read:
+                self.run_check("INCOMPLETE")
+                read.assert_not_called()
+
+    def test_ctime_is_checked_within_one_metadata_source(self):
+        # Windows lstat and fstat can expose different stable ctime fields.
+        fstat = os.fstat
+
+        def offset_ctime(fd):
+            info = fstat(fd)
+            return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                                   st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                                   st_ctime_ns=info.st_ctime_ns + 1_000_000)
+
+        with patch.object(os, "fstat", offset_ctime):
+            self.run_check("MATCH")
+        with self.receipt.open("rb") as handle:
+            changed = [fstat(handle.fileno()), offset_ctime(handle.fileno())]
+        with patch.object(os, "fstat", side_effect=changed):
+            self.run_check("INCOMPLETE")
+
+    def test_detect_mutation_of_previously_read_receipt(self):
+        original = checker.file_key
+
+        def replace_receipt(stream, size):
+            self.receipt.write_bytes(b"changed")
+            return original(stream, size)
+
+        with patch.object(checker, "file_key", side_effect=replace_receipt):
+            self.assertEqual(self.run_check("INCOMPLETE")["side"], "receipts")
+
+    def test_detect_growth_during_read_or_a_short_read(self):
+        for size in (2, 4):
+            with self.assertRaises(OSError):
+                checker.file_key(io.BytesIO(b"abc"), size)
+
+
+if __name__ == "__main__":
+    unittest.main()

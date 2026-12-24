@@ -1,6 +1,15 @@
 # NOTES — MediaGrab (public GitHub repo + self-update)
 
 ## Decisions
+- Desktop collection verification is separate from the phone. `scripts/verify_receipts.py`
+  accepts the three-field Android receipt (UTF-8 JSON, at most 4 KiB, positive signed
+  64-bit size, lowercase digest, UTC date with 0, 3, 6 or 9 fractional digits). It
+  streams files in 1 MiB blocks and retains metadata per entry. It compares directory
+  snapshots and open file identities. On Windows, compare change times only within
+  the same metadata API because handle and path timestamps can differ. The report
+  omits filenames and digests unless explicitly requested. Receipts remain unsigned.
+  Run `python -B -m unittest discover -s scripts -p test_verify_receipts.py` for
+  synthetic checks independent of Android storage, the document picker and devices.
 - A job's output name is the requested label. Only an explicit file check asks the provider
   for the display name of that exact URI. This avoids adding a metadata query between a
   provider write and its durable checkpoint. Unavailable metadata cannot erase a byte match.
